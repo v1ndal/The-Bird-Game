@@ -1,0 +1,25 @@
+{
+  "name": "pik-pik-arena",
+  "private": true,
+  "version": "1.0.0",
+  "description": "ПИК-ПИК: Птичья арена — top-down арена-баттлер про птиц и зверей с уникальными спеками, картами и рейтингом",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173 --strictPort",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 5173 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test:sim": "tsx tests/sim.ts",
+    "test:ui": "esbuild tests/dom-smoke.ts --bundle --format=esm --platform=node --loader:.css=empty --external:jsdom --outfile=.cache/dom-smoke.mjs --log-level=warning && node .cache/dom-smoke.mjs",
+    "test": "npm run typecheck && npm run test:sim && npm run test:ui"
+  },
+  "devDependencies": {
+    "@fontsource/rubik": "^5.1.0",
+    "@fontsource/russo-one": "^5.1.0",
+    "@napi-rs/canvas": "^1.2.1",
+    "jsdom": "^31.0.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10"
+  }
+}
