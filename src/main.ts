@@ -1,918 +1,953 @@
 // ─────────────────────────────────────────────────────────────
-//  ПИК-ПИК: Птичья арена — интерфейс и экраны
+//  ПИК-ПИК 3D: главный модуль — меню, очередь, пик, голосование,
+//  матч, результаты, настройки, тренировка. UI на русском.
 // ─────────────────────────────────────────────────────────────
-import '@fontsource/rubik/400.css';
-import '@fontsource/rubik/500.css';
-import '@fontsource/rubik/700.css';
-import '@fontsource/rubik/900.css';
-import '@fontsource/russo-one/400.css';
 import './style.css';
+import { CHARACTERS, MAPS, BOT_NAMES, BOT_TAGS, charById, mapById, rankOf, rankInfo, RANKS } from './game/data';
+import { clamp, fmtTime, loadSettings, saveSettings, keyLabel, type Settings, Input, audio, type Quality } from './game/core';
+import { drawLayoutSchematic, buildLayout } from './game/layout';
+import { Sim, type HeroSlot, type MatchConfig } from './game/sim';
+import { think } from './game/ai';
+import { createScene, type SceneRig } from './game/scene';
+import { Renderer } from './game/render';
+import { loadProfile, saveProfile, recordMatch, eloDelta, defaultProfile, type Profile, winRate, kd } from './profile';
 
-import { audio, clamp, pick, rand, randInt, Input, TAU } from './game/core';
-import { BOT_NAMES, BOT_TAGS, CHARACTERS, MAPS, charById, mapById, rankInfo, RANKS } from './game/data';
-import { drawCreature, drawMapPreview } from './game/render';
-import { Match, escapeHtml, type MatchResult } from './game/match';
-import {
-  applyElo,
-  kd,
-  loadProfile,
-  randomName,
-  recordMatch,
-  saveProfile,
-  scoreForPlace,
-  updateLeaderboard,
-  winRate,
-  type Mode,
-  type Profile,
-} from './profile';
-
-const ui = document.getElementById('ui') as HTMLElement;
-const stage = document.getElementById('stage') as HTMLElement;
-const canvas = document.getElementById('game') as HTMLCanvasElement;
-const hudEl = document.getElementById('hud') as HTMLElement;
+type Screen = 'menu' | 'settings' | 'queue' | 'pick' | 'mapvote' | 'loading' | 'match' | 'results' | 'training-pick' | 'leaderboard' | 'history';
 
 let profile: Profile = loadProfile();
-if (!profile.name) {
-  profile.name = randomName();
-  saveProfile(profile);
+let settings: Settings = loadSettings();
+let input: Input = new Input(settings);
+let current: Screen = 'menu';
+let appEl: HTMLElement;
+let canvas: HTMLCanvasElement;
+let minimapCanvas: HTMLCanvasElement;
+let rig: SceneRig | null = null;
+let renderer: Renderer | null = null;
+let sim: Sim | null = null;
+let lastTime = 0;
+let rafId = 0;
+let paused = false;
+let pickTimer = 30;
+let pickSelected = 'chicken';
+let mapVotes: Record<string, number> = {};
+let myMapVote: string | null = null;
+let queueT = 0;
+let matchResult: ReturnType<Sim['result']> | null = null;
+let resultDelta = 0;
+let prevRating = 0;
+let trainingCharId = 'chicken';
+let trainingMapId = 'farm';
+
+// ── утилиты DOM ──────────────────────────────────────────────
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
 }
-const input = new Input(stage);
-let match: Match | null = null;
-input.onPause = () => match?.togglePause();
-
-const isTouch = window.matchMedia('(pointer: coarse)').matches;
-if (isTouch) document.body.classList.add('touch');
-
-audio.setSfx(profile.settings.sfx);
-audio.setMusic(profile.settings.music);
-
-// ── вспомогательные ───────────────────────────────────────────
-const dpr = () => Math.min(window.devicePixelRatio || 1, 2);
-
-function paintPortrait(cv: HTMLCanvasElement, charId: string, size: number, facing = -0.35) {
-  const d = dpr();
-  cv.width = Math.round(size * d);
-  cv.height = Math.round(size * d);
-  cv.style.width = `${size}px`;
-  cv.style.height = `${size}px`;
-  const c = cv.getContext('2d')!;
-  c.setTransform(d, 0, 0, d, 0, 0);
-  c.clearRect(0, 0, size, size);
-  drawCreature(c, charById(charId), {
-    x: size / 2,
-    y: size / 2 + size * 0.06,
-    facing,
-    wing: 1.1,
-    scale: (size / 104) * 1.0,
-  });
+function clearApp() {
+  appEl.innerHTML = '';
 }
-
-function paintAll(root: HTMLElement) {
-  root.querySelectorAll<HTMLCanvasElement>('canvas[data-portrait]').forEach((cv) => {
-    paintPortrait(cv, cv.dataset.portrait ?? 'chicken', Number(cv.dataset.size ?? 92));
-  });
+function btn(label: string, cls = '', onClick: () => void): HTMLButtonElement {
+  const b = el('button', `btn ${cls}`, label);
+  b.addEventListener('click', () => { audio.play('ui'); onClick(); });
+  return b;
 }
 
-function toast(text: string) {
-  const t = document.createElement('div');
-  t.className = 'toast';
-  t.textContent = text;
-  document.body.appendChild(t);
-  setTimeout(() => t.remove(), 2400);
-}
-
-function rankBadgeHtml(rating: number, big = false) {
-  const info = rankInfo(rating);
-  return `<div class="rank-badge" style="background:linear-gradient(160deg, ${info.rank.color}, ${info.rank.color}99)">${big ? info.rank.name.slice(0, 2).toUpperCase() : info.rank.name.slice(0, 1)}</div>`;
-}
-
-function showStage(on: boolean) {
-  stage.classList.toggle('hidden', !on);
-  ui.classList.toggle('hidden', on);
-}
-
-function setScreen(html: string) {
-  showStage(false);
-  ui.innerHTML = html;
-  ui.scrollTop = 0;
-}
-
-// ── ГЛАВНОЕ МЕНЮ ─────────────────────────────────────────────
-let heroRaf = 0;
-function stopHero() {
-  if (heroRaf) cancelAnimationFrame(heroRaf);
-  heroRaf = 0;
-}
-
-function showMenu() {
-  stopHero();
-  const info = rankInfo(profile.rating);
-  setScreen(`
-    <div class="screen">
-      <div class="topbar">
-        <div class="logo">
-          <div class="logo-mark">🐥</div>
-          <div>
-            <div class="logo-title">ПИК-ПИК</div>
-            <div class="logo-sub">Птичья арена</div>
-          </div>
-        </div>
-        <div class="profile-chip">
-          ${rankBadgeHtml(profile.rating)}
-          <div>
-            <div class="pc-name">${escapeHtml(profile.name)} <button class="btn ghost small" data-go="settings" style="padding:2px 8px;font-size:11px">✎</button></div>
-            <div class="pc-sub">${info.label} · ${profile.games} ${pluralGames(profile.games)} · ${winRate(profile)}% побед</div>
-          </div>
-          <div class="pc-rating">${profile.rating}</div>
-        </div>
-      </div>
-
-      <div class="hero">
-        <canvas id="hero-bird" width="180" height="180" style="width:180px;height:180px;margin:0 auto 6px;display:block"></canvas>
-        <h1>ПИК-ПИК</h1>
-        <p class="tagline">Клюй. Прокачивай спеки. Забирай рейтинг.<br>
-          <b>${CHARACTERS.length} персонажей</b> · <b>${MAPS.length} арен</b> · <b>рейтинг ELO</b> и таблица лидеров</p>
-
-        <div class="menu-actions">
-          <button class="btn primary big" data-go="select">▶ В БОЙ</button>
-          <div class="menu-row">
-            <button class="btn mint" data-train="1">ТРЕНИРОВКА</button>
-            <button class="btn" data-go="chars">ПЕРСОНАЖИ</button>
-            <button class="btn" data-go="maps">КАРТЫ</button>
-            <button class="btn" data-go="lb">РЕЙТИНГ</button>
-            <button class="btn" data-go="history">ИСТОРИЯ</button>
-            <button class="btn" data-go="settings">НАСТРОЙКИ</button>
-          </div>
-        </div>
-
-        <div class="stat-cards">
-          <div class="stat-card"><div class="v">${profile.rating}</div><div class="k">Рейтинг</div></div>
-          <div class="stat-card"><div class="v">${profile.wins}<span style="font-size:14px;color:var(--muted)"> / ${profile.games}</span></div><div class="k">Победы</div></div>
-          <div class="stat-card"><div class="v">${profile.kos}</div><div class="k">Нокауты</div></div>
-          <div class="stat-card"><div class="v">${kd(profile)}</div><div class="k">K/D</div></div>
-          <div class="stat-card"><div class="v">${profile.peak}</div><div class="k">Пик рейтинга</div></div>
-        </div>
-
-        <p class="hint" style="margin-top:22px">
-          ${isTouch ? 'Левая половина экрана — джойстик · кнопки ПИК и СПЕК справа · прицел автоматический' : '<b>WASD</b> — движение · <b>мышь</b> — прицел · <b>ЛКМ / J</b> — клюнуть · <b>ПКМ / SPACE</b> — спек · <b>ESC</b> — пауза'}
-        </p>
-      </div>
-    </div>
-  `);
-  // анимированный «талисман» меню
-  const cv = document.getElementById('hero-bird') as HTMLCanvasElement | null;
-  if (cv) {
-    const d = dpr();
-    cv.width = 180 * d;
-    cv.height = 180 * d;
-    const c = cv.getContext('2d')!;
-    const def = charById(profile.charId);
-    const t0 = performance.now();
-    const loop = (t: number) => {
-      heroRaf = requestAnimationFrame(loop);
-      const time = (t - t0) / 1000;
-      c.setTransform(d, 0, 0, d, 0, 0);
-      c.clearRect(0, 0, 180, 180);
-      // мягкое свечение
-      const g = c.createRadialGradient(90, 100, 10, 90, 100, 80);
-      g.addColorStop(0, 'rgba(255,197,61,0.20)');
-      g.addColorStop(1, 'rgba(255,197,61,0)');
-      c.fillStyle = g;
-      c.fillRect(0, 0, 180, 180);
-      drawCreature(c, def, {
-        x: 90,
-        y: 104 + Math.sin(time * 2.2) * 5,
-        facing: -0.3 + Math.sin(time * 0.7) * 0.18,
-        wing: time * 7,
-        squash: 1 + Math.sin(time * 2.2) * 0.03,
-        scale: 1.5,
-        attack: Math.max(0, Math.sin(time * 1.6)) * 0.7,
-      });
-      // перышки вокруг
-      for (let i = 0; i < 6; i++) {
-        const a = time * 0.5 + (i / 6) * TAU;
-        const rr2 = 74 + Math.sin(time * 1.4 + i) * 8;
-        c.save();
-        c.translate(90 + Math.cos(a) * rr2, 96 + Math.sin(a) * rr2 * 0.6);
-        c.rotate(a * 2);
-        c.globalAlpha = 0.4;
-        c.fillStyle = i % 2 ? '#ffd76a' : '#7fe3d4';
-        c.beginPath();
-        c.ellipse(0, 0, 7, 3, 0, 0, TAU);
-        c.fill();
-        c.restore();
-      }
-    };
-    heroRaf = requestAnimationFrame(loop);
-  }
-}
-
-const pluralGames = (n: number) => {
-  const d = n % 10;
-  const h = n % 100;
-  if (d === 1 && h !== 11) return 'матч';
-  if (d >= 2 && d <= 4 && (h < 12 || h > 14)) return 'матча';
-  return 'матчей';
-};
-
-// ── ВЫБОР ПЕРСОНАЖА ───────────────────────────────────────────
-let selChar = profile.charId;
-let selMode: 'ffa' | 'duel' = profile.mode;
-let previewRaf = 0;
-
-function starBar(v: number) {
-  let out = '<div class="stat-bar">';
-  for (let i = 1; i <= 5; i++) out += `<i style="flex:1" class="${i <= v ? '' : 'off'}"></i>`;
-  return out + '</div>';
-}
-
-function panelHtml() {
-  const def = charById(selChar);
-  const cs = profile.charStats[def.id];
-  return `
-    <div class="panel sel-panel">
-      <canvas class="sel-preview" id="sel-preview" width="340" height="168"></canvas>
-      <div class="sel-name">${def.name}</div>
-      <div class="sel-title">${def.kind} · ${def.title}</div>
-      <p class="sel-desc">${def.desc}</p>
-      <div class="ability-box">
-        <div class="ab-name">✦ ${def.abilityName}</div>
-        <div class="ab-desc">${def.abilityDesc}</div>
-        <div class="ab-cd">Перезарядка: ${def.abilityCd} сек · ${isTouch ? 'кнопка СПЕК' : 'ПКМ или SPACE'}</div>
-      </div>
-      <div class="stat-row"><span class="lbl">Сила</span>${starBar(def.stars.power)}</div>
-      <div class="stat-row"><span class="lbl">Скорость</span>${starBar(def.stars.speed)}</div>
-      <div class="stat-row"><span class="lbl">Защита</span>${starBar(def.stars.defense)}</div>
-      <div class="stat-row"><span class="lbl">Сложность</span>${starBar(def.stars.difficulty)}</div>
-      <div class="stat-row"><span class="lbl">Здоровье</span><b>${def.hp}</b></div>
-      ${cs ? `<div class="stat-row"><span class="lbl">Твой опыт</span><span class="hint">${cs.games} матчей · ${cs.kos} нокаутов · ${cs.wins} побед</span></div>` : ''}
-      <div class="mode-toggle">
-        <button data-mode="ffa" class="${selMode === 'ffa' ? 'on' : ''}">4 ИГРОКА</button>
-        <button data-mode="duel" class="${selMode === 'duel' ? 'on' : ''}">ДУЭЛЬ 1×1</button>
-      </div>
-      <button class="btn primary" data-fight="1" style="width:100%">НАЙТИ МАТЧ</button>
-    </div>`;
-}
-
-function showSelect() {
-  stopHero();
-  setScreen(`
-    <div class="screen">
-      <div class="topbar">
-        <button class="btn ghost small" data-go="menu">← НАЗАД</button>
-        <div class="logo"><div class="logo-mark">🐥</div><div><div class="logo-title" style="font-size:20px">ВЫБОР ПТИЦЫ</div><div class="logo-sub">Кем будешь пикать?</div></div></div>
-        <div class="profile-chip">${rankBadgeHtml(profile.rating)}<div><div class="pc-rating">${profile.rating}</div><div class="pc-sub">${rankInfo(profile.rating).label}</div></div></div>
-      </div>
-      <div class="select-wrap">
-        <div>
-          <div class="section-title">Ростер · ${CHARACTERS.length} персонажей</div>
-          <div class="char-grid">
-            ${CHARACTERS.map(
-              (c) => `
-              <div class="char-card ${c.id === selChar ? 'sel' : ''}" data-char="${c.id}">
-                <canvas data-portrait="${c.id}" data-size="92"></canvas>
-                <div class="cc-name">${c.name}</div>
-                <div class="cc-kind">${c.kind}</div>
-                <div class="cc-ab">${c.abilityName}</div>
-              </div>`,
-            ).join('')}
-          </div>
-        </div>
-        ${panelHtml()}
-      </div>
-    </div>
-  `);
-  paintAll(ui);
-  animatePreview();
-}
-
-function animatePreview() {
-  if (previewRaf) cancelAnimationFrame(previewRaf);
-  const cv = document.getElementById('sel-preview') as HTMLCanvasElement | null;
-  if (!cv) return;
-  const d = dpr();
-  const W = 340;
-  const H = 168;
-  cv.width = W * d;
-  cv.height = H * d;
-  const c = cv.getContext('2d')!;
-  const def = charById(selChar);
-  const t0 = performance.now();
-  const loop = (t: number) => {
-    previewRaf = requestAnimationFrame(loop);
-    const time = (t - t0) / 1000;
-    c.setTransform(d, 0, 0, d, 0, 0);
-    c.clearRect(0, 0, W, H);
-    const g = c.createRadialGradient(W / 2, H * 0.62, 6, W / 2, H * 0.62, 120);
-    g.addColorStop(0, `${def.look.accent}44`);
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    c.fillStyle = g;
-    c.fillRect(0, 0, W, H);
-    drawCreature(c, def, {
-      x: W / 2,
-      y: H * 0.6 + Math.sin(time * 2.4) * 4,
-      facing: -0.25 + Math.sin(time * 0.9) * 0.2,
-      wing: time * 8,
-      squash: 1 + Math.sin(time * 2.4) * 0.035,
-      scale: 1.75,
-      attack: Math.max(0, Math.sin(time * 2.0)) * 0.8,
-    });
-  };
-  previewRaf = requestAnimationFrame(loop);
-}
-
-function refreshSelect() {
-  ui.querySelectorAll<HTMLElement>('.char-card').forEach((el) => el.classList.toggle('sel', el.dataset.char === selChar));
-  const panel = ui.querySelector('.sel-panel') as HTMLElement | null;
-  if (panel) {
-    panel.outerHTML = panelHtml();
-    animatePreview();
-  }
-}
-
-// ── КАРТЫ ─────────────────────────────────────────────────────
-function showMaps() {
-  stopHero();
-  if (previewRaf) cancelAnimationFrame(previewRaf);
-  setScreen(`
-    <div class="screen">
-      <div class="topbar">
-        <button class="btn ghost small" data-go="menu">← НАЗАД</button>
-        <div class="logo"><div class="logo-mark">🗺️</div><div><div class="logo-title" style="font-size:20px">АРЕНЫ</div><div class="logo-sub">${MAPS.length} карт с механиками</div></div></div>
-        <div class="profile-chip"><div class="pc-sub" style="max-width:280px;text-align:right">Отмечай любимые — матчмейкинг будет искать матч именно на них</div></div>
-      </div>
-      <div class="section-title">Карты</div>
-      <div class="map-grid">
-        ${MAPS.map((m) => {
-          const on = profile.preferredMaps.includes(m.id);
-          return `
-          <div class="map-card ${on ? 'sel' : ''}" data-map="${m.id}">
-            <canvas data-mapprev="${m.id}"></canvas>
-            <div class="map-body">
-              <div style="display:flex;align-items:center;gap:10px">
-                <div class="map-name" style="flex:1">${m.name}</div>
-                <button class="btn small ${on ? 'mint' : 'ghost'}" data-maptoggle="${m.id}">${on ? '✓ В ПРЕДПОЧТ.' : 'В ПРЕДПОЧТ.'}</button>
-              </div>
-              <span class="mech-badge">${m.mechanicName}</span>
-              <div class="map-desc">${m.desc}<br><b style="color:var(--mint)">${m.mechanicDesc}</b></div>
-              <button class="btn small" data-trainmap="${m.id}" style="margin-top:10px">▶ ТРЕНИРОВКА ЗДЕСЬ</button>
-            </div>
-          </div>`;
-        }).join('')}
-      </div>
-      <p class="hint" style="margin-top:16px">Если не выбрать ни одной карты — матчмейкинг возьмёт случайную.</p>
-    </div>
-  `);
-  ui.querySelectorAll<HTMLCanvasElement>('canvas[data-mapprev]').forEach((cv) => {
-    drawMapPreview(cv, mapById(cv.dataset.mapprev!), 360, 176);
-  });
-}
-
-// ── ЛИДЕРБОРД ─────────────────────────────────────────────────
-function showLeaderboard() {
-  stopHero();
-  updateLeaderboard(profile);
-  saveProfile(profile);
-  const rows = profile.leaderboard
-    .map((e, i) => {
-      const info = rankInfo(e.rating);
-      const wr = e.games ? Math.round((e.wins / e.games) * 100) : 0;
-      return `
-      <div class="lb-row ${e.you ? 'you' : ''}">
-        <div class="lb-pos ${i < 3 ? 'top' : ''}">${i + 1}</div>
-        ${rankBadgeHtml(e.rating)}
-        <div class="lb-main">
-          <div class="lb-name">${escapeHtml(e.name)}${e.you ? ' <span style="color:var(--amber)">· это ты</span>' : ''}</div>
-          <div class="lb-sub">${charById(e.charId).name} · ${e.wins} побед из ${e.games} · ${wr}%</div>
-        </div>
-        <div class="lb-rank" style="color:${info.rank.color}">${info.label}</div>
-        <div class="lb-rating">${e.rating}</div>
-      </div>`;
-    })
-    .join('');
-  setScreen(`
-    <div class="screen">
-      <div class="topbar">
-        <button class="btn ghost small" data-go="menu">← НАЗАД</button>
-        <div class="logo"><div class="logo-mark">🏆</div><div><div class="logo-title" style="font-size:20px">ТАБЛИЦА ЛИДЕРОВ</div><div class="logo-sub">Сезон 1 · обновляется после каждого матча</div></div></div>
-      </div>
-      <div class="section-title">Топ-20</div>
-      ${rows}
-      <div class="section-title">Ранги</div>
-      <div class="stat-cards">
-        ${RANKS.map(
-          (r) => `<div class="stat-card"><div class="v" style="color:${r.color};font-size:18px">${r.name}</div><div class="k">от ${r.min}</div></div>`,
-        ).join('')}
-      </div>
-    </div>
-  `);
-}
-
-// ── ИСТОРИЯ ───────────────────────────────────────────────────
-function showHistory() {
-  stopHero();
-  const rows = profile.history.length
-    ? profile.history
-        .map((h) => {
-          const d = new Date(h.t);
-          const deltaCls = h.delta > 0 ? 'delta-up' : h.delta < 0 ? 'delta-down' : 'delta-zero';
-          const modeName = h.mode === 'duel' ? 'Дуэль' : h.mode === 'training' ? 'Тренировка' : 'FFA';
-          return `
-          <div class="hist-row">
-            <div class="hist-place pos-${h.place <= 3 ? h.place : 'n'}">#${h.place}</div>
-            <div class="hist-main">
-              <div class="hist-map">${escapeHtml(h.mapName)} <span class="hint">· ${modeName} · ${charById(h.charId).name}</span></div>
-              <div class="hist-sub">${d.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} · ${h.players} игрока</div>
-            </div>
-            <div class="hint">${h.kos} КО · ${h.deaths} смертей</div>
-            <div class="hist-delta ${deltaCls}">${h.delta > 0 ? '+' : ''}${h.delta}</div>
-            <div class="hint">${h.rating}</div>
-          </div>`;
-        })
-        .join('')
-    : '<p class="hint">Пока пусто. Сыграй первый матч — и он появится здесь.</p>';
-  setScreen(`
-    <div class="screen">
-      <div class="topbar">
-        <button class="btn ghost small" data-go="menu">← НАЗАД</button>
-        <div class="logo"><div class="logo-mark">📜</div><div><div class="logo-title" style="font-size:20px">ИСТОРИЯ МАТЧЕЙ</div><div class="logo-sub">Последние ${profile.history.length} ${pluralGames(profile.history.length)}</div></div></div>
-      </div>
-      <div class="section-title">Статистика</div>
-      <div class="stat-cards">
-        <div class="stat-card"><div class="v">${profile.games}</div><div class="k">Матчей</div></div>
-        <div class="stat-card"><div class="v">${profile.wins}</div><div class="k">Побед</div></div>
-        <div class="stat-card"><div class="v">${winRate(profile)}%</div><div class="k">Винрейт</div></div>
-        <div class="stat-card"><div class="v">${profile.kos}</div><div class="k">Нокауты</div></div>
-        <div class="stat-card"><div class="v">${profile.deaths}</div><div class="k">Смерти</div></div>
-        <div class="stat-card"><div class="v">${profile.peak}</div><div class="k">Пик рейтинга</div></div>
-      </div>
-      <div class="section-title">Матчи</div>
-      ${rows}
-    </div>
-  `);
-}
-
-// ── НАСТРОЙКИ ─────────────────────────────────────────────────
-function showSettings() {
-  stopHero();
-  if (previewRaf) cancelAnimationFrame(previewRaf);
-  const s = profile.settings;
-  const sw = (k: keyof typeof s, label: string, desc: string) => `
-    <div class="settings-row">
-      <div><div style="font-weight:700">${label}</div><div class="hint">${desc}</div></div>
-      <button class="switch ${s[k] ? 'on' : ''}" data-set="${k}"></button>
-    </div>`;
-  setScreen(`
-    <div class="screen" style="max-width:720px">
-      <div class="topbar">
-        <button class="btn ghost small" data-go="menu">← НАЗАД</button>
-        <div class="logo"><div class="logo-mark">⚙️</div><div><div class="logo-title" style="font-size:20px">НАСТРОЙКИ</div><div class="logo-sub">Профиль и звук</div></div></div>
-      </div>
-      <div class="section-title">Профиль</div>
-      <div class="panel">
-        <div class="hint" style="margin-bottom:8px">Никнейм (видят соперники в лобби и таблице лидеров)</div>
-        <div style="display:flex;gap:8px">
-          <input type="text" id="name-input" maxlength="18" value="${escapeHtml(profile.name)}" />
-          <button class="btn small" data-act="savename">СОХРАНИТЬ</button>
-        </div>
-        <div class="stat-cards">
-          <div class="stat-card"><div class="v">${profile.rating}</div><div class="k">Рейтинг</div></div>
-          <div class="stat-card"><div class="v">${rankInfo(profile.rating).label}</div><div class="k">Ранг</div></div>
-          <div class="stat-card"><div class="v">${profile.games}</div><div class="k">Матчей</div></div>
-        </div>
-      </div>
-      <div class="section-title">Звук и эффекты</div>
-      <div class="panel">
-        ${sw('sfx', 'Звуковые эффекты', 'Клювы, попадания, нокауты')}
-        ${sw('music', 'Музыка', 'Фоновая музыка в меню и матче')}
-        ${sw('shake', 'Тряска экрана', 'Отдача при попаданиях и взрывах')}
-      </div>
-      <div class="section-title">Опасная зона</div>
-      <div class="panel">
-        <div class="settings-row" style="border:0">
-          <div><div style="font-weight:700">Сбросить прогресс</div><div class="hint">Рейтинг, история и таблица лидеров начнутся заново</div></div>
-          <button class="btn danger small" data-act="reset">СБРОСИТЬ</button>
-        </div>
-      </div>
-      <p class="hint" style="margin-top:18px">Управление: ${isTouch ? 'джойстик слева, кнопки ПИК/СПЕК справа, автоприцел' : 'WASD — движение, мышь — прицел, ЛКМ/J — клюв, ПКМ/SPACE — способность, ESC — пауза'}</p>
-    </div>
-  `);
-}
-
-// ── МАТЧМЕЙКИНГ ───────────────────────────────────────────────
-interface RosterEntry {
-  name: string;
-  charId: string;
-  rating: number;
-  skill: number;
-}
-let searchTimer: number | null = null;
-let searchTimeout: number | null = null;
-let lobbyTimer: number | null = null;
-let currentRoster: RosterEntry[] = [];
-let currentMapId = '';
-
-function pickMap(): string {
-  const pool = profile.preferredMaps.length ? profile.preferredMaps : MAPS.map((m) => m.id);
-  return pick(pool);
-}
-
-function makeRoster(mode: Mode): RosterEntry[] {
-  const n = mode === 'duel' ? 1 : 3;
-  const used = new Set<string>([profile.name]);
-  const out: RosterEntry[] = [];
-  for (let i = 0; i < n; i++) {
-    let name = '';
-    for (let k = 0; k < 50; k++) {
-      name = Math.random() < 0.3 ? `${pick(BOT_TAGS)} ${pick(BOT_NAMES)}` : pick(BOT_NAMES);
-      if (!used.has(name)) break;
-    }
-    used.add(name);
-    const rating = Math.round(clamp(profile.rating + rand(-180, 180), 350, 2400));
-    out.push({
-      name,
-      charId: pick(CHARACTERS).id,
-      rating,
-      skill: clamp(0.3 + (rating - 800) * 0.0009 + rand(-0.06, 0.06), 0.3, 1),
-    });
-  }
-  return out;
-}
-
-function stopTimers() {
-  if (searchTimer !== null) clearInterval(searchTimer);
-  if (lobbyTimer !== null) clearInterval(lobbyTimer);
-  if (searchTimeout !== null) clearTimeout(searchTimeout);
-  searchTimer = null;
-  lobbyTimer = null;
-  searchTimeout = null;
-}
-
-function startMatchmaking(mode: 'ffa' | 'duel') {
-  stopHero();
-  if (previewRaf) cancelAnimationFrame(previewRaf);
-  stopTimers();
-  selMode = mode;
-  profile.mode = mode;
-  profile.charId = selChar;
-  saveProfile(profile);
-  currentRoster = makeRoster(mode);
-  currentMapId = pickMap();
-
-  const started = performance.now();
-  const duration = rand(1400, 3600);
-  setScreen(`
-    <div class="screen">
-      <div class="mm-card">
-        <div class="radar">
-          <div class="ring"></div><div class="ring"></div><div class="ring"></div>
-          <div class="sweep"></div>
-          <div class="dot" style="top:34%;left:62%"></div>
-          <div class="dot" style="top:70%;left:28%;animation-delay:.6s"></div>
-        </div>
-        <div class="mm-title">ПОИСК СОПЕРНИКОВ</div>
-        <div class="mm-sub">${mode === 'duel' ? 'Дуэль 1×1' : 'Каждый за себя · 4 игрока'} · диапазон рейтинга ±200</div>
-        <div class="mm-timer" id="mm-timer">0:00</div>
-        <div class="hint">Ищем птиц твоего уровня…</div>
-        <div style="margin-top:22px"><button class="btn ghost" data-go="menu">ОТМЕНА</button></div>
-      </div>
-    </div>
-  `);
-  const tick = () => {
-    const el = document.getElementById('mm-timer');
-    if (!el) return;
-    const s = Math.floor((performance.now() - started) / 1000);
-    el.textContent = `0:${String(s).padStart(2, '0')}`;
-  };
-  searchTimer = setInterval(tick, 250);
-  searchTimeout = setTimeout(() => {
-    if (searchTimer !== null) clearInterval(searchTimer);
-    searchTimer = null;
-    searchTimeout = null;
-    showLobby();
-  }, duration);
-}
-
-function showLobby() {
-  const map = mapById(currentMapId);
-  const all = [{ name: profile.name, charId: selChar, rating: profile.rating, you: true }, ...currentRoster.map((r) => ({ ...r, you: false }))];
-  setScreen(`
-    <div class="screen">
-      <div class="mm-card">
-        <div class="mm-title" style="color:var(--mint)">МАТЧ НАЙДЕН!</div>
-        <div class="mm-sub">${selMode === 'duel' ? 'Дуэль 1×1' : 'Каждый за себя · 4 игрока'}</div>
-        <div class="lobby">
-          ${all
-            .map(
-              (p, i) => `
-            <div class="lobby-card ${p.you ? 'you' : ''}" style="animation-delay:${i * 0.08}s">
-              <canvas data-portrait="${p.charId}" data-size="44"></canvas>
-              <div>
-                <div class="lc-name">${escapeHtml(p.name)}${p.you ? ' <span style="color:var(--amber)">(ты)</span>' : ''}</div>
-                <div class="lc-sub">${charById(p.charId).name} · ${rankInfo(p.rating).label}</div>
-              </div>
-              <div class="lc-rating">${p.rating}</div>
-            </div>`,
-            )
-            .join('')}
-        </div>
-        <div class="map-reveal">
-          <canvas data-mapprev="${map.id}"></canvas>
-          <div style="display:flex;align-items:center;gap:10px;margin-top:8px">
-            <div style="flex:1;text-align:left">
-              <div style="font-family:var(--display);font-size:16px">${map.name}</div>
-              <div class="hint">${map.mechanicName} — ${map.mechanicDesc}</div>
-            </div>
-          </div>
-        </div>
-        <div class="mm-countdown" id="mm-count">3</div>
-        <div class="hint">Приготовься…</div>
-      </div>
-    </div>
-  `);
-  paintAll(ui);
-  ui.querySelectorAll<HTMLCanvasElement>('canvas[data-mapprev]').forEach((cv) => drawMapPreview(cv, mapById(cv.dataset.mapprev!), 640, 210));
-  let n = 3;
-  const el = document.getElementById('mm-count');
-  if (el) el.textContent = String(n);
-  audio.play('countdown');
-  lobbyTimer = setInterval(() => {
-    n--;
-    if (n <= 0) {
-      stopTimers();
-      beginMatch(selMode, currentMapId, currentRoster);
-      return;
-    }
-    audio.play('countdown');
-    const e2 = document.getElementById('mm-count');
-    if (e2) e2.textContent = String(n);
-  }, 900);
-}
-
-function startTraining(mapId?: string) {
-  stopHero();
-  if (previewRaf) cancelAnimationFrame(previewRaf);
-  stopTimers();
-  profile.charId = selChar;
-  saveProfile(profile);
-  const roster = makeRoster('ffa');
-  beginMatch('training', mapId ?? pickMap(), roster);
-}
-
-function beginMatch(mode: Mode, mapId: string, roster: RosterEntry[]) {
-  stopTimers();
-  if (match) {
-    match.dispose();
-    match = null;
-  }
-  showStage(true);
-  ui.innerHTML = '';
-  hudEl.innerHTML = '';
-  canvas.width = 1;
-  match = new Match({
-    mode,
-    mapId,
-    charId: selChar,
-    playerName: profile.name,
-    rating: profile.rating,
-    canvas,
-    hud: hudEl,
-    input,
-    shake: profile.settings.shake,
-    roster,
-    onEnd: (r) => onMatchEnd(r),
-    onExit: () => {
-      match?.dispose();
-      match = null;
-      showStage(false);
-      showMenu();
-    },
-  });
-  match.start();
-}
-
-// ── РЕЗУЛЬТАТЫ ───────────────────────────────────────────────
-function onMatchEnd(r: MatchResult) {
-  match?.dispose();
-  match = null;
-  showStage(false);
-  hudEl.innerHTML = '';
-
-  const isTraining = r.mode === 'training';
-  const score = scoreForPlace(r.place, r.players);
-  const elo = isTraining ? { delta: 0, rating: profile.rating, expected: 0.5 } : applyElo(profile, r.oppRatings, score);
-  const before = profile.rating;
-  if (!isTraining) {
-    recordMatch(profile, {
-      mode: r.mode,
-      mapId: r.mapId,
-      mapName: r.mapName,
-      place: r.place,
-      players: r.players,
-      kos: r.kos,
-      deaths: r.deaths,
-      delta: elo.delta,
-      rating: elo.rating,
-      win: r.win,
-    });
-  }
-  showResults(r, before, elo.rating, elo.delta);
-}
-
-function showResults(r: MatchResult, before: number, after: number, delta: number) {
-  const isTraining = r.mode === 'training';
-  const info = rankInfo(after);
-  const placeWord = r.win ? 'ПОБЕДА!' : r.place === 2 ? 'ВТОРОЕ МЕСТО' : r.place === 3 ? 'ТРЕТЬЕ МЕСТО' : 'ПОСЛЕДНЕЕ МЕСТО';
-  const deltaCls = delta > 0 ? 'delta-up' : delta < 0 ? 'delta-down' : 'delta-zero';
-  setScreen(`
-    <div class="screen">
-      <div class="res-card">
-        <h2 class="res-title ${r.win ? 'win' : 'lose'}">${isTraining ? 'ТРЕНИРОВКА' : placeWord}</h2>
-        <div class="res-place">${escapeHtml(r.mapName)} · ${r.mode === 'duel' ? 'дуэль' : 'каждый за себя'} · ${r.kos} нокаутов · ${r.deaths} смертей · ${r.damage} урона</div>
-
-        ${
-          isTraining
-            ? `<div class="res-rating"><div class="num">${after}</div><div class="hint">рейтинг не меняется<br>в тренировке</div></div>`
-            : `<div class="res-rating">
-                <div class="num" style="color:var(--muted)">${before}</div>
-                <div style="font-size:26px;color:var(--muted)">→</div>
-                <div class="num" id="res-rating">${before}</div>
-                <div class="res-delta ${deltaCls}">${delta > 0 ? '+' : ''}${delta}</div>
-              </div>`
-        }
-        <div style="display:flex;align-items:center;justify-content:center;gap:10px">
-          ${rankBadgeHtml(after)}
-          <div style="text-align:left">
-            <div style="font-family:var(--display);font-size:17px;color:${info.rank.color}">${info.label}</div>
-            <div class="hint">${info.isLegend ? `очков: ${after - info.rank.min}` : `до следующего ранга: ${Math.ceil(info.next!.min - after)}`}</div>
-          </div>
-        </div>
-        <div class="rank-progress"><i id="res-bar" style="width:0%"></i></div>
-        <div class="hint">${Math.round(info.progress * 100)}% прогресса ранга</div>
-
-        <div class="res-board">
-          ${r.standings
-            .map(
-              (s, i) => `
-            <div class="res-row ${s.isLocal ? 'you' : ''}">
-              <div class="res-pos pos-${i + 1 <= 3 ? i + 1 : 'n'}">${i + 1}</div>
-              <canvas data-portrait="${s.charId}" data-size="34"></canvas>
-              <div class="res-main">
-                <div class="res-name">${escapeHtml(s.name)}${s.isLocal ? ' <span style="color:var(--amber)">(ты)</span>' : ''}</div>
-                <div class="res-sub">${charById(s.charId).name} · ${s.deaths} смертей · ${s.damage} урона · ${s.rating} рейтинга</div>
-              </div>
-              <div class="res-kos">${s.kos}</div>
-            </div>`,
-            )
-            .join('')}
-        </div>
-
-        <div class="res-actions">
-          <button class="btn primary" data-act="again">ЕЩЁ МАТЧ</button>
-          <button class="btn" data-go="select">СМЕНИТЬ ПТИЦУ</button>
-          <button class="btn ghost" data-go="menu">В МЕНЮ</button>
-        </div>
-      </div>
-    </div>
-  `);
-  paintAll(ui);
-
-  // анимация рейтинга
-  const numEl = document.getElementById('res-rating');
-  const barEl = document.getElementById('res-bar');
-  if (numEl && !isTraining) {
-    const t0 = performance.now();
-    const dur = 1100;
-    const step = (t: number) => {
-      const k = clamp((t - t0) / dur, 0, 1);
-      const e = 1 - Math.pow(1 - k, 3);
-      numEl.textContent = String(Math.round(before + (after - before) * e));
-      if (k < 1) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  }
-  if (barEl) {
-    requestAnimationFrame(() => {
-      barEl.style.width = `${Math.round(info.progress * 100)}%`;
-    });
-  }
-  if (r.win) audio.play('win');
-}
-
-// ── обработчики ───────────────────────────────────────────────
-ui.addEventListener('click', (e) => {
-  const target = (e.target as HTMLElement).closest<HTMLElement>('[data-go],[data-char],[data-mode],[data-fight],[data-train],[data-trainmap],[data-maptoggle],[data-set],[data-act]');
-  if (!target) return;
+// ── АУДИО: инициализируем при первом взаимодействии ─────────
+function ensureAudio() {
   audio.init();
-  audio.play('ui');
-  const d = target.dataset;
+  audio.setMusicVolume(settings.music);
+  audio.setSfxVolume(settings.sfx);
+}
 
-  if (d.char) {
-    selChar = d.char;
-    refreshSelect();
-    return;
+// ── ЭКРАН: главное меню ──────────────────────────────────────
+function showMenu() {
+  current = 'menu';
+  clearApp();
+  const rank = rankInfo(profile.rating);
+  const wrap = el('div', 'screen menu');
+  const title = el('div', 'game-title', 'ПИК-ПИК');
+  const subtitle = el('div', 'game-subtitle', 'Птичья арена 3D');
+  wrap.append(title, subtitle);
+  const card = el('div', 'menu-card');
+  const rankLine = el('div', 'rank-line');
+  const rankBadge = el('span', 'rank-badge');
+  rankBadge.style.background = rank.rank.color;
+  rankBadge.textContent = rank.label;
+  const ratingTxt = el('span', '', `${profile.rating} XP`);
+  rankLine.append(rankBadge, ratingTxt);
+  card.append(rankLine);
+  const nameLine = el('div', 'name-line', profile.name);
+  card.append(nameLine);
+  const statsLine = el('div', 'stats-line', `${profile.wins}/${profile.games} побед · ${winRate(profile)}% · K/D ${kd(profile)}`);
+  card.append(statsLine);
+  wrap.append(card);
+  const buttons = el('div', 'menu-buttons');
+  buttons.append(
+    btn('Рейтинговая игра 5×5', 'primary', () => startQueue()),
+    btn('Тренировка', '', () => showTrainingPick()),
+    btn('Настройки', '', () => showSettings()),
+    btn('Лидерборд', '', () => showLeaderboard()),
+    btn('История матчей', '', () => showHistory()),
+  );
+  wrap.append(buttons);
+  const footer = el('div', 'menu-footer', 'WASD — движение · ЛКМ — атака · Q/E — способности · ПКМ — камера · Esc — пауза');
+  wrap.append(footer);
+  appEl.append(wrap);
+  input.endFrame();
+}
+
+// ── ЭКРАН: настройки ─────────────────────────────────────────
+function showSettings() {
+  current = 'settings';
+  clearApp();
+  const wrap = el('div', 'screen settings-screen');
+  wrap.append(el('h2', 'screen-title', 'Настройки'));
+  const card = el('div', 'settings-card');
+  // управление
+  const ctrlSec = el('div', 'settings-section');
+  ctrlSec.append(el('h3', '', 'Управление'));
+  const rebindRow = (label: string, key: keyof Settings, code: string): HTMLElement => {
+    const row = el('div', 'rebind-row');
+    row.append(el('span', 'rebind-label', label));
+    const keyBtn = el('button', 'key-btn', keyLabel(code));
+    keyBtn.addEventListener('click', () => {
+      keyBtn.textContent = 'Нажмите клавишу…';
+      keyBtn.classList.add('capturing');
+      input.capture = (c: string) => {
+        input.capture = null;
+        keyBtn.classList.remove('capturing');
+        settings[key] = c as never;
+        keyBtn.textContent = keyLabel(c);
+        saveSettings(settings);
+        audio.play('ui');
+      };
+    });
+    row.append(keyBtn);
+    return row;
+  };
+  ctrlSec.append(rebindRow('Атака', 'attack', settings.attack));
+  ctrlSec.append(rebindRow('Способность 1', 'ability1', settings.ability1));
+  ctrlSec.append(rebindRow('Способность 2', 'ability2', settings.ability2));
+  card.append(ctrlSec);
+  // графика
+  const gfxSec = el('div', 'settings-section');
+  gfxSec.append(el('h3', '', 'Графика'));
+  const qRow = el('div', 'quality-row');
+  for (const q of ['low', 'medium', 'high'] as Quality[]) {
+    const b = el('button', `quality-btn ${settings.quality === q ? 'active' : ''}`, q === 'low' ? 'Низкое' : q === 'medium' ? 'Среднее' : 'Высокое');
+    b.addEventListener('click', () => {
+      settings.quality = q;
+      saveSettings(settings);
+      gfxSec.querySelectorAll('.quality-btn').forEach((x) => x.classList.remove('active'));
+      b.classList.add('active');
+      audio.play('ui');
+    });
+    qRow.append(b);
   }
-  if (d.mode) {
-    selMode = d.mode as 'ffa' | 'duel';
-    refreshSelect();
-    return;
-  }
-  if (d.maptoggle) {
-    const id = d.maptoggle;
-    const i = profile.preferredMaps.indexOf(id);
-    if (i >= 0) profile.preferredMaps.splice(i, 1);
-    else profile.preferredMaps.push(id);
-    saveProfile(profile);
-    showMaps();
-    return;
-  }
-  if (d.trainmap) {
-    startTraining(d.trainmap);
-    return;
-  }
-  if (d.train) {
-    startTraining();
-    return;
-  }
-  if (d.fight) {
-    startMatchmaking(selMode);
-    return;
-  }
-  if (d.set) {
-    const k = d.set as 'sfx' | 'music' | 'shake';
-    profile.settings[k] = !profile.settings[k];
-    saveProfile(profile);
-    if (k === 'sfx') audio.setSfx(profile.settings.sfx);
-    if (k === 'music') audio.setMusic(profile.settings.music);
-    showSettings();
-    return;
-  }
-  if (d.act === 'savename') {
-    const inp = document.getElementById('name-input') as HTMLInputElement | null;
-    const v = (inp?.value ?? '').trim().slice(0, 18);
-    if (v.length < 2) {
-      toast('Ник должен быть хотя бы из 2 символов');
+  gfxSec.append(qRow);
+  card.append(gfxSec);
+  // звук
+  const sndSec = el('div', 'settings-section');
+  sndSec.append(el('h3', '', 'Звук'));
+  const musicRow = el('div', 'slider-row');
+  musicRow.append(el('span', 'slider-label', 'Музыка'));
+  const musicSlider = el('input', 'slider') as HTMLInputElement;
+  musicSlider.type = 'range';
+  musicSlider.min = '0';
+  musicSlider.max = '1';
+  musicSlider.step = '0.05';
+  musicSlider.value = String(settings.music);
+  musicSlider.addEventListener('input', () => {
+    settings.music = parseFloat(musicSlider.value);
+    audio.setMusicVolume(settings.music);
+  });
+  musicSlider.addEventListener('change', () => saveSettings(settings));
+  musicRow.append(musicSlider);
+  sndSec.append(musicRow);
+  const sfxRow = el('div', 'slider-row');
+  sfxRow.append(el('span', 'slider-label', 'Звуковые эффекты'));
+  const sfxSlider = el('input', 'slider') as HTMLInputElement;
+  sfxSlider.type = 'range';
+  sfxSlider.min = '0';
+  sfxSlider.max = '1';
+  sfxSlider.step = '0.05';
+  sfxSlider.value = String(settings.sfx);
+  sfxSlider.addEventListener('input', () => {
+    settings.sfx = parseFloat(sfxSlider.value);
+    audio.setSfxVolume(settings.sfx);
+    audio.play('hit');
+  });
+  sfxSlider.addEventListener('change', () => saveSettings(settings));
+  sfxRow.append(sfxSlider);
+  sndSec.append(sfxRow);
+  card.append(sndSec);
+  // камера
+  const camSec = el('div', 'settings-section');
+  camSec.append(el('h3', '', 'Камера'));
+  const sensRow = el('div', 'slider-row');
+  sensRow.append(el('span', 'slider-label', 'Чувствительность'));
+  const sensSlider = el('input', 'slider') as HTMLInputElement;
+  sensSlider.type = 'range';
+  sensSlider.min = '0.5';
+  sensSlider.max = '2';
+  sensSlider.step = '0.1';
+  sensSlider.value = String(settings.sens);
+  sensSlider.addEventListener('input', () => {
+    settings.sens = parseFloat(sensSlider.value);
+  });
+  sensSlider.addEventListener('change', () => saveSettings(settings));
+  sensRow.append(sensSlider);
+  camSec.append(sensRow);
+  card.append(camSec);
+  wrap.append(card);
+  wrap.append(btn('Назад', 'back-btn', () => showMenu()));
+  appEl.append(wrap);
+}
+
+// ── ЭКРАН: рейтинговая очередь ───────────────────────────────
+function startQueue() {
+  current = 'queue';
+  queueT = 0;
+  clearApp();
+  const wrap = el('div', 'screen queue-screen');
+  wrap.append(el('h2', 'screen-title', 'Поиск игры 5×5'));
+  const status = el('div', 'queue-status', 'Поиск противников…');
+  wrap.append(status);
+  const dots = el('div', 'queue-dots');
+  wrap.append(dots);
+  const timer = el('div', 'queue-timer', '0:00');
+  wrap.append(timer);
+  const cancel = btn('Отмена', 'back-btn', () => showMenu());
+  wrap.append(cancel);
+  appEl.append(wrap);
+  audio.play('tick');
+  // анимация поиска
+  const duration = 4000 + Math.random() * 3000;
+  const start = performance.now();
+  const tick = () => {
+    if (current !== 'queue') return;
+    const t = performance.now() - start;
+    queueT = t / 1000;
+    timer.textContent = fmtTime(queueT);
+    const n = Math.floor(t / 400) % 4;
+    dots.textContent = '●'.repeat(n) + '○'.repeat(3 - n);
+    if (t >= duration) {
+      status.textContent = 'Игра найдена!';
+      status.classList.add('found');
+      audio.play('found');
+      setTimeout(() => {
+        if (current === 'queue') startPick();
+      }, 800);
       return;
     }
-    profile.name = v;
-    saveProfile(profile);
-    toast('Ник сохранён');
-    showSettings();
-    return;
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+
+// ── ЭКРАН: выбор персонажа (30 сек) ──────────────────────────
+function startPick() {
+  current = 'pick';
+  pickTimer = 30;
+  pickSelected = profile.charId || 'chicken';
+  clearApp();
+  const wrap = el('div', 'screen pick-screen');
+  const header = el('div', 'pick-header');
+  header.append(el('h2', '', 'Выбор героя'));
+  const timerEl = el('div', 'pick-timer', '30');
+  header.append(timerEl);
+  wrap.append(header);
+  const info = el('div', 'pick-info');
+  wrap.append(info);
+  const grid = el('div', 'char-grid');
+  wrap.append(grid);
+  const confirm = btn('Подтвердить', 'primary confirm-btn', () => { if (current === 'pick') confirmPick(); });
+  confirm.style.opacity = '0.5';
+  wrap.append(confirm);
+  appEl.append(wrap);
+  renderCharInfo(pickSelected, info);
+  const renderGrid = () => {
+    grid.innerHTML = '';
+    for (const c of CHARACTERS) {
+      const card = el('div', `char-card ${pickSelected === c.id ? 'selected' : ''}`);
+      card.dataset.id = c.id;
+      const portrait = el('div', 'char-portrait');
+      portrait.style.background = `linear-gradient(135deg, ${c.look.body}, ${c.look.accent})`;
+      portrait.style.borderColor = pickSelected === c.id ? c.look.accent : '';
+      card.append(portrait);
+      card.append(el('div', 'char-name', c.name));
+      card.append(el('div', `char-role role-${c.role.toLowerCase()}`, c.role));
+      card.addEventListener('click', () => {
+        audio.play('ui');
+        pickSelected = c.id;
+        renderCharInfo(c.id, info);
+        grid.querySelectorAll('.char-card').forEach((x) => x.classList.remove('selected'));
+        card.classList.add('selected');
+        confirm.style.opacity = '1';
+      });
+      grid.append(card);
+    }
+  };
+  renderGrid();
+  audio.play('countdown');
+  const tick = () => {
+    if (current !== 'pick') return;
+    pickTimer -= 0.1;
+    timerEl.textContent = String(Math.ceil(Math.max(0, pickTimer)));
+    if (pickTimer <= 5) timerEl.classList.add('urgent');
+    if (pickTimer <= 0) {
+      confirmPick();
+      return;
+    }
+    setTimeout(tick, 100);
+  };
+  setTimeout(tick, 100);
+}
+
+function renderCharInfo(id: string, container: HTMLElement) {
+  const c = charById(id);
+  container.innerHTML = '';
+  const left = el('div', 'char-info-left');
+  const portrait = el('div', 'char-info-portrait');
+  portrait.style.background = `linear-gradient(135deg, ${c.look.body}, ${c.look.accent})`;
+  left.append(portrait);
+  left.append(el('div', 'char-info-name', c.name));
+  left.append(el('div', 'char-info-title', c.title));
+  left.append(el('div', `char-role role-${c.role.toLowerCase()}`, c.role));
+  left.append(el('div', 'char-kind', c.kind));
+  container.append(left);
+  const right = el('div', 'char-info-right');
+  const originBox = el('div', 'origin-box');
+  originBox.append(el('div', 'origin-label', 'Происхождение'));
+  originBox.append(el('div', 'origin-text', c.origin));
+  right.append(originBox);
+  right.append(el('div', 'char-desc', c.desc));
+  // статы
+  const stats = el('div', 'char-stats');
+  const stars = c.stars;
+  const statRow = (label: string, val: number) => {
+    const r = el('div', 'stat-row');
+    r.append(el('span', 'stat-label', label));
+    const bar = el('div', 'stat-bar');
+    for (let i = 0; i < 5; i++) {
+      bar.append(el('span', `star ${i < val ? 'filled' : ''}`, '★'));
+    }
+    r.append(bar);
+    return r;
+  };
+  stats.append(statRow('Сила', stars.power));
+  stats.append(statRow('Скорость', stars.speed));
+  stats.append(statRow('Защита', stars.defense));
+  stats.append(statRow('Сложность', stars.difficulty));
+  right.append(stats);
+  // способности
+  const abBox = el('div', 'abilities-box');
+  abBox.append(el('div', 'origin-label', 'Способности'));
+  for (const ab of c.abilities) {
+    const abItem = el('div', 'ability-item');
+    abItem.append(el('div', 'ability-name', `${ab.name} · КД ${ab.cd}с`));
+    abItem.append(el('div', 'ability-desc', ab.desc));
+    abBox.append(abItem);
   }
-  if (d.act === 'reset') {
-    if (!confirm('Точно сбросить весь прогресс? Рейтинг вернётся к 1000.')) return;
-    profile = loadProfile();
-    const keepName = profile.name;
-    const fresh = { ...profile, rating: 1000, peak: 1000, wins: 0, games: 0, kos: 0, deaths: 0, history: [], charStats: {}, name: keepName };
-    profile = fresh;
-    updateLeaderboard(profile);
-    saveProfile(profile);
-    toast('Прогресс сброшен');
-    showMenu();
-    return;
+  right.append(abBox);
+  container.append(right);
+}
+
+function confirmPick() {
+  if (current !== 'pick') return;
+  profile.charId = pickSelected;
+  saveProfile(profile);
+  audio.play('ui');
+  startMapVote();
+}
+
+// ── ЭКРАН: голосование за карту ──────────────────────────────
+function startMapVote() {
+  current = 'mapvote';
+  mapVotes = {};
+  myMapVote = null;
+  clearApp();
+  const wrap = el('div', 'screen mapvote-screen');
+  const header = el('div', 'mapvote-header');
+  header.append(el('h2', '', 'Голосование за карту'));
+  const timerEl = el('div', 'pick-timer', '15');
+  header.append(timerEl);
+  wrap.append(header);
+  const grid = el('div', 'map-grid');
+  wrap.append(grid);
+  appEl.append(wrap);
+  // боты голосуют
+  const botVotes = ['farm', 'ice', 'lava', 'forest', 'beach', 'desert', 'sky', 'swamp', 'neon', 'junk'];
+  for (let i = 0; i < 9; i++) {
+    const pick = botVotes[Math.floor(Math.random() * botVotes.length)];
+    mapVotes[pick] = (mapVotes[pick] ?? 0) + 1;
   }
-  if (d.act === 'again') {
-    startMatchmaking(selMode);
-    return;
+  const renderMaps = () => {
+    grid.innerHTML = '';
+    for (const m of MAPS) {
+      const card = el('div', `map-card ${myMapVote === m.id ? 'voted' : ''}`);
+      const preview = el('canvas', 'map-preview') as HTMLCanvasElement;
+      preview.width = 200;
+      preview.height = 120;
+      const ctx = preview.getContext('2d')!;
+      drawLayoutSchematic(ctx, m, 200, 120);
+      card.append(preview);
+      card.append(el('div', 'map-name', m.name));
+      card.append(el('div', 'map-mech', m.mechanicName));
+      const votes = el('div', 'map-votes', ` Голосов: ${mapVotes[m.id] ?? 0}`);
+      card.append(votes);
+      card.addEventListener('click', () => {
+        if (myMapVote) {
+          mapVotes[myMapVote] = Math.max(0, (mapVotes[myMapVote] ?? 0) - 1);
+        }
+        myMapVote = m.id;
+        mapVotes[m.id] = (mapVotes[m.id] ?? 0) + 1;
+        audio.play('ui');
+        renderMaps();
+      });
+      grid.append(card);
+    }
+  };
+  renderMaps();
+  let vt = 15;
+  const tick = () => {
+    if (current !== 'mapvote') return;
+    vt -= 0.1;
+    timerEl.textContent = String(Math.ceil(Math.max(0, vt)));
+    if (vt <= 5) timerEl.classList.add('urgent');
+    if (vt <= 0) {
+      finishMapVote();
+      return;
+    }
+    setTimeout(tick, 100);
+  };
+  setTimeout(tick, 100);
+}
+
+function finishMapVote() {
+  // выбираем карту с максимумом голосов
+  let best = 'farm';
+  let max = -1;
+  for (const m of MAPS) {
+    const v = mapVotes[m.id] ?? 0;
+    if (v > max) { max = v; best = m.id; }
   }
-  if (d.go) {
-    stopTimers();
-    switch (d.go) {
-      case 'menu':
-        showMenu();
-        break;
-      case 'select':
-      case 'chars':
-        showSelect();
-        break;
-      case 'maps':
-        showMaps();
-        break;
-      case 'lb':
-        showLeaderboard();
-        break;
-      case 'history':
-        showHistory();
-        break;
-      case 'settings':
-        showSettings();
-        break;
+  if (myMapVote) best = myMapVote; // свой голос всегда учитывается
+  startLoading(mapById(best));
+}
+
+// ── ЭКРАН: загрузка ──────────────────────────────────────────
+function startLoading(map: typeof MAPS[0]) {
+  current = 'loading';
+  clearApp();
+  const wrap = el('div', 'screen loading-screen');
+  wrap.append(el('h2', '', 'Загрузка…'));
+  wrap.append(el('div', 'loading-map', map.name));
+  const bar = el('div', 'loading-bar');
+  const fill = el('div', 'loading-fill');
+  bar.append(fill);
+  wrap.append(bar);
+  appEl.append(wrap);
+  // создаём матч
+  setTimeout(() => startRankedMatch(map), 600);
+}
+
+// ── запуск рейтингового матча ────────────────────────────────
+function startRankedMatch(map: typeof MAPS[0]) {
+  const heroes: HeroSlot[] = [];
+  const lanes = ['top', 'mid', 'bot', 'top', 'bot'] as const;
+  const myChar = charById(profile.charId);
+  // игрок в команде 0
+  heroes.push({ team: 0, charId: myChar.id, name: profile.name, isPlayer: true, rating: profile.rating, lane: 'mid' });
+  // союзники-боты
+  for (let i = 1; i < 5; i++) {
+    const c = CHARACTERS[(i * 3 + map.seed) % 20];
+    heroes.push({ team: 0, charId: c.id, name: BOT_NAMES[i], rating: profile.rating + Math.floor(Math.random() * 200 - 100), lane: lanes[i], skill: 0.65 });
+  }
+  // противники
+  for (let i = 0; i < 5; i++) {
+    const c = CHARACTERS[(i * 5 + map.seed + 7) % 20];
+    heroes.push({ team: 1, charId: c.id, name: BOT_NAMES[i + 5], tag: BOT_TAGS[i], rating: profile.rating + Math.floor(Math.random() * 200 - 100), lane: lanes[i], skill: 0.65 });
+  }
+  const cfg: MatchConfig = { map, mode: 'ranked', heroes, seed: Date.now() % 999999 };
+  startMatch(cfg);
+}
+
+// ── ЭКРАН: тренировка (выбор карты и героя) ──────────────────
+function showTrainingPick() {
+  current = 'training-pick';
+  trainingCharId = profile.charId || 'chicken';
+  clearApp();
+  const wrap = el('div', 'screen training-screen');
+  wrap.append(el('h2', 'screen-title', 'Тренировка'));
+  const left = el('div', 'training-left');
+  left.append(el('h3', '', 'Выберите карту'));
+  const mapGrid = el('div', 'map-grid small');
+  for (const m of MAPS) {
+    const card = el('div', `map-card ${trainingMapId === m.id ? 'voted' : ''}`);
+    const preview = el('canvas', 'map-preview') as HTMLCanvasElement;
+    preview.width = 160;
+    preview.height = 96;
+    drawLayoutSchematic(preview.getContext('2d')!, m, 160, 96);
+    card.append(preview);
+    card.append(el('div', 'map-name', m.name));
+    card.addEventListener('click', () => { trainingMapId = m.id; audio.play('ui'); showTrainingPick(); });
+    mapGrid.append(card);
+  }
+  left.append(mapGrid);
+  wrap.append(left);
+  const right = el('div', 'training-right');
+  right.append(el('h3', '', 'Выберите героя'));
+  const charGrid = el('div', 'char-grid small');
+  for (const c of CHARACTERS) {
+    const card = el('div', `char-card ${trainingCharId === c.id ? 'selected' : ''}`);
+    const portrait = el('div', 'char-portrait');
+    portrait.style.background = `linear-gradient(135deg, ${c.look.body}, ${c.look.accent})`;
+    card.append(portrait);
+    card.append(el('div', 'char-name', c.name));
+    card.addEventListener('click', () => { trainingCharId = c.id; audio.play('ui'); showTrainingPick(); });
+    charGrid.append(card);
+  }
+  right.append(charGrid);
+  wrap.append(right);
+  const start = btn('Начать тренировку', 'primary', () => startTrainingMatch());
+  wrap.append(start);
+  wrap.append(btn('Назад', 'back-btn', () => showMenu()));
+  appEl.append(wrap);
+}
+
+function startTrainingMatch() {
+  const map = mapById(trainingMapId);
+  const c = charById(trainingCharId);
+  const heroes: HeroSlot[] = [
+    { team: 0, charId: c.id, name: profile.name, isPlayer: true, rating: profile.rating, lane: 'mid' },
+  ];
+  // 2 союзных бота для атмосферы
+  heroes.push({ team: 0, charId: CHARACTERS[3].id, name: 'Тренер', rating: 1000, lane: 'top', skill: 0.5 });
+  // 3 манекена + 2 пассивных бота
+  for (let i = 0; i < 3; i++) {
+    heroes.push({ team: 1, charId: CHARACTERS[(i + 5) % 20].id, name: 'Бот-' + (i + 1), rating: 1000, lane: (['mid', 'top', 'bot'] as const)[i], skill: 0.3 });
+  }
+  const cfg: MatchConfig = { map, mode: 'training', heroes, seed: Date.now() % 999999 };
+  startMatch(cfg);
+}
+
+// ── запуск матча (общий) ─────────────────────────────────────
+function startMatch(cfg: MatchConfig) {
+  current = 'match';
+  paused = false;
+  clearApp();
+  const canvasWrap = el('div', 'canvas-wrap');
+  canvas = el('canvas', 'game-canvas') as HTMLCanvasElement;
+  canvasWrap.append(canvas);
+  minimapCanvas = el('canvas', 'minimap') as HTMLCanvasElement;
+  minimapCanvas.width = 180;
+  minimapCanvas.height = 180;
+  const hud = buildHud();
+  appEl.append(canvasWrap, minimapCanvas, hud);
+  // инициализируем аудио
+  ensureAudio();
+  input = new Input(settings);
+  // сцена
+  rig = createScene(cfg.map, buildLayoutCached(cfg.map), canvas, settings.quality);
+  sim = new Sim(cfg);
+  renderer = new Renderer(rig, sim, minimapCanvas);
+  if (renderer.cam) renderer.cam.setSensitivity(settings.sens);
+  lastTime = performance.now();
+  audio.play('start');
+  cancelAnimationFrame(rafId);
+  rafId = requestAnimationFrame(matchLoop);
+}
+
+let layoutCache: { mapId: string; layout: ReturnType<typeof buildLayout> } | null = null;
+function buildLayoutCached(map: typeof MAPS[0]) {
+  if (!layoutCache || layoutCache.mapId !== map.id) {
+    layoutCache = { mapId: map.id, layout: buildLayout(map) };
+  }
+  return layoutCache.layout;
+}
+
+// ── HUD ──────────────────────────────────────────────────────
+function buildHud(): HTMLElement {
+  const hud = el('div', 'hud');
+  // верхняя панель: счёт, таймер
+  const topBar = el('div', 'hud-top');
+  const scoreL = el('div', 'score score-blue', '0');
+  const timerEl = el('div', 'hud-timer', '0:00');
+  const scoreR = el('div', 'score score-red', '0');
+  topBar.append(scoreL, timerEl, scoreR);
+  hud.append(topBar);
+  // башни
+  const towersBar = el('div', 'hud-towers');
+  hud.append(towersBar);
+  // нижняя панель: способности
+  const bottom = el('div', 'hud-bottom');
+  const hpBar = el('div', 'hp-bar');
+  const hpFill = el('div', 'hp-fill');
+  hpBar.append(hpFill);
+  const hpText = el('div', 'hp-text', '');
+  hpBar.append(hpText);
+  bottom.append(hpBar);
+  const abBox = el('div', 'ability-box');
+  bottom.append(abBox);
+  hud.append(bottom);
+  // подсказка
+  const hint = el('div', 'hud-hint', 'WASD двигаться · ЛКМ атака · Q/E способности · ПКМ камера · Esc пауза');
+  hud.append(hint);
+  return hud;
+}
+
+function updateHud() {
+  if (!sim || !renderer) return;
+  const topBar = appEl.querySelector('.hud-top') as HTMLElement;
+  if (topBar) {
+    (topBar.children[0] as HTMLElement).textContent = String(sim.kills[0]);
+    (topBar.children[1] as HTMLElement).textContent = fmtTime(sim.time);
+    (topBar.children[2] as HTMLElement).textContent = String(sim.kills[1]);
+  }
+  // башни
+  const towersBar = appEl.querySelector('.hud-towers') as HTMLElement;
+  if (towersBar) {
+    towersBar.innerHTML = '';
+    const t0 = sim.towers.filter((t) => t.team === 0);
+    const t1 = sim.towers.filter((t) => t.team === 1);
+    const renderTeam = (team: typeof t0, color: string, side: string) => {
+      const col = el('div', `towers-col ${side}`);
+      for (const t of team) {
+        const ic = el('div', `tower-ic ${t.kind}${t.alive ? '' : ' dead'}${t.vulnerable ? ' vuln' : ''}`);
+        ic.style.color = color;
+        ic.title = `${t.kind === 'core' ? 'Ядро' : 'Башня'} ${Math.round(t.hp)}/${t.maxHp}`;
+        col.append(ic);
+      }
+      towersBar.append(col);
+    };
+    renderTeam(t0, '#4fa3ff', 'left');
+    towersBar.append(el('div', 'towers-vs', 'vs'));
+    renderTeam(t1, '#ff5a5a', 'right');
+  }
+  // способности
+  const abBox = appEl.querySelector('.ability-box') as HTMLElement;
+  if (abBox && sim.player && sim.player.def) {
+    abBox.innerHTML = '';
+    const p = sim.player;
+    const def = p.def!;
+    const keys = [keyLabel(settings.attack), keyLabel(settings.ability1), keyLabel(settings.ability2)];
+    const cds = [0, p.cds[0], p.cds[1]];
+    const labels = ['Атака', def.abilities[0].name, def.abilities[1].name];
+    const maxCds = [p.stats.attackCd, def.abilities[0].cd, def.abilities[1].cd];
+    const colors = ['#ffffff', def.abilities[0].effects[0] && 'color' in def.abilities[0].effects[0] ? def.abilities[0].effects[0].color : '#fff', def.abilities[1].effects[0] && 'color' in def.abilities[1].effects[0] ? def.abilities[1].effects[0].color : '#fff'];
+    for (let i = 0; i < 3; i++) {
+      const ab = el('div', 'ability-slot');
+      const icon = el('div', 'ability-icon');
+      icon.style.borderColor = colors[i] || '#fff';
+      icon.style.background = i > 0 ? `${colors[i]}22` : '';
+      icon.textContent = labels[i][0];
+      ab.append(icon);
+      const key = el('div', 'ability-key', keys[i]);
+      ab.append(key);
+      if (cds[i] > 0) {
+        const overlay = el('div', 'ability-cd');
+        overlay.style.height = `${(cds[i] / maxCds[i]) * 100}%`;
+        ab.append(overlay);
+        const cdTxt = el('div', 'ability-cd-txt', cds[i] >= 1 ? String(Math.ceil(cds[i])) : '');
+        ab.append(cdTxt);
+      }
+      abBox.append(ab);
     }
   }
-});
+  // HP
+  const hpFill = appEl.querySelector('.hp-fill') as HTMLElement;
+  const hpText = appEl.querySelector('.hp-text') as HTMLElement;
+  if (hpFill && hpText && sim.player) {
+    const p = sim.player;
+    const frac = clamp(p.hp / p.maxHp, 0, 1);
+    hpFill.style.width = `${frac * 100}%`;
+    if (!p.alive) {
+      hpFill.style.width = '0%';
+      hpText.textContent = `Возрождение через ${Math.ceil(p.respawnT)}с`;
+      hpFill.style.background = '#666';
+    } else {
+      hpText.textContent = `${Math.round(p.hp)} / ${Math.round(p.maxHp)}`;
+      hpFill.style.background = p.shield > 0 ? '#aaf' : '#4fff6f';
+    }
+  }
+}
 
-window.addEventListener('resize', () => {
-  match?.renderer.resize();
-});
-window.addEventListener('pointerdown', () => audio.init(), { once: false });
-window.addEventListener('keydown', () => audio.init(), { once: false });
+// ── игровой цикл ─────────────────────────────────────────────
+function matchLoop(now: number) {
+  rafId = requestAnimationFrame(matchLoop);
+  if (current !== 'match' || !sim || !renderer || !rig) return;
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  if (paused) {
+    renderer.render();
+    return;
+  }
+  dt = Math.min(dt, 0.05);
+  // ввод
+  const p = sim.player;
+  if (p && p.alive) {
+    const axis = input.moveAxis();
+    // движение в системе координат камеры
+    const cam = renderer.cam;
+    const cosY = Math.cos(cam.yaw);
+    const sinY = Math.sin(cam.yaw);
+    // forward = (-cosY*?, ...), проецируем ось на мир
+    const forwardX = -sinY;
+    const forwardZ = -cosY;
+    const rightX = cosY;
+    const rightZ = -sinY;
+    const mx = axis.x * rightX + axis.y * forwardX;
+    const mz = axis.x * rightZ + axis.y * forwardZ;
+    sim.input.moveX = mx;
+    sim.input.moveZ = mz;
+    // прицел: проекция мыши на землю
+    const aim = cam.worldFromScreen(input.mouseX * 2 - 1, -(input.mouseY * 2 - 1), 0, sim.layout.S);
+    sim.input.aimX = aim.x;
+    sim.input.aimZ = aim.z;
+    sim.input.attack = input.isDown('attack');
+    if (input.justPressed('ab1')) sim.input.ab1 = true;
+    if (input.justPressed('ab2')) sim.input.ab2 = true;
+  } else {
+    sim.input.moveX = 0;
+    sim.input.moveZ = 0;
+    sim.input.attack = false;
+  }
+  // пауза
+  if (input.justPressed('pause')) {
+    togglePause();
+  }
+  // камера
+  if (input.isDown('cam') || input.mouseDX !== 0) {
+    renderer.cam.drag(input.mouseDX, 0);
+  }
+  if (input.wheel !== 0) {
+    renderer.cam.zoom(input.wheel);
+  }
+  // фокус камеры на игроке
+  if (p) {
+    renderer.cam.follow(p.x, p.z, 1.2);
+  }
+  renderer.cam.apply();
+  // симуляция
+  if (!paused) {
+    sim.update(dt, think);
+    // звук по событиям
+    for (const ev of sim.events) {
+      if (ev.type === 'hit') audio.play('hit');
+      else if (ev.type === 'death' && ev.hero) audio.play('ko');
+      else if (ev.type === 'cast') audio.play('ability');
+      else if (ev.type === 'towerDown') audio.play('tower');
+      else if (ev.type === 'levelup') audio.play('levelup');
+      else if (ev.type === 'projectileHit' && ev.aoe > 0) audio.play('boom');
+    }
+    renderer.consumeEvents();
+    renderer.updateEffects(dt);
+    renderer.sync();
+    renderer.render();
+    renderer.drawMinimap();
+    updateHud();
+    if (sim.ended) {
+      endMatch();
+      return;
+    }
+  }
+  input.endFrame();
+}
 
-// ── старт ─────────────────────────────────────────────────────
-// служебный хук для автотестов (на игру не влияет)
-;(window as unknown as { __pikpik: unknown }).__pikpik = {
-  match: () => match,
-  profile: () => profile,
-};
+function togglePause() {
+  paused = !paused;
+  if (paused) {
+    audio.play('uiBack');
+    const overlay = el('div', 'pause-overlay');
+    overlay.append(el('h2', '', 'Пауза'));
+    overlay.append(btn('Продолжить', 'primary', () => { overlay.remove(); togglePause(); }));
+    overlay.append(btn('Настройки', '', () => { showSettings(); overlay.remove(); }));
+    overlay.append(btn('Выйти в меню', 'back-btn', () => { overlay.remove(); exitMatch(); }));
+    appEl.append(overlay);
+  } else {
+    audio.play('ui');
+    appEl.querySelector('.pause-overlay')?.remove();
+    lastTime = performance.now();
+  }
+}
 
-showMenu();
+function exitMatch() {
+  cancelAnimationFrame(rafId);
+  paused = false;
+  if (renderer) renderer.dispose();
+  if (rig) rig.dispose();
+  renderer = null;
+  rig = null;
+  sim = null;
+  showMenu();
+}
+
+// ── завершение матча ─────────────────────────────────────────
+function endMatch() {
+  if (!sim) return;
+  cancelAnimationFrame(rafId);
+  matchResult = sim.result();
+  const isRanked = sim.cfg.mode === 'ranked';
+  if (isRanked) {
+    prevRating = profile.rating;
+    resultDelta = eloDelta(profile, matchResult.enemyRatings, matchResult.win);
+    const newProfile = recordMatch(profile, {
+      mode: 'ranked',
+      mapId: sim.cfg.map.id,
+      mapName: sim.cfg.map.name,
+      win: matchResult.win,
+      kills: matchResult.kills,
+      deaths: matchResult.deaths,
+      assists: matchResult.assists,
+      dmg: matchResult.dmg,
+      towers: matchResult.towers,
+      delta: resultDelta,
+      charId: profile.charId,
+      duration: Math.round(matchResult.duration),
+    });
+    // подставим delta в запись
+    profile = newProfile;
+    saveProfile(profile);
+    audio.play(matchResult.win ? 'win' : 'lose');
+  } else {
+    audio.play(matchResult.win ? 'win' : 'lose');
+  }
+  showResults();
+}
+
+function showResults() {
+  current = 'results';
+  if (renderer) renderer.dispose();
+  if (rig) rig.dispose();
+  renderer = null;
+  rig = null;
+  clearApp();
+  const r = matchResult!;
+  const wrap = el('div', 'screen results-screen');
+  const verdict = el('div', `results-verdict ${r.win ? 'win' : 'lose'}`, r.win ? 'ПОБЕДА!' : 'ПОРАЖЕНИЕ');
+  wrap.append(verdict);
+  const card = el('div', 'results-card');
+  if (sim && sim.cfg.mode === 'ranked') {
+    const ratingBox = el('div', 'rating-box');
+    ratingBox.append(el('div', 'rating-old', `${prevRating} XP`));
+    const deltaEl = el('div', `rating-delta ${resultDelta >= 0 ? 'pos' : 'neg'}`, `${resultDelta >= 0 ? '+' : ''}${resultDelta}`);
+    ratingBox.append(deltaEl);
+    const newRank = rankInfo(profile.rating);
+    const badge = el('span', 'rank-badge');
+    badge.style.background = newRank.rank.color;
+    badge.textContent = newRank.label;
+    const newRatingEl = el('div', 'rating-new', `${profile.rating} XP`);
+    newRatingEl.append(badge);
+    ratingBox.append(newRatingEl);
+    card.append(ratingBox);
+  }
+  const stats = el('div', 'results-stats');
+  const statLine = (l: string, v: string) => stats.append(el('div', 'result-stat', `<b>${l}</b> ${v}`));
+  statLine('Фраги', String(r.kills));
+  statLine('Смерти', String(r.deaths));
+  statLine('Помощь', String(r.assists));
+  statLine('Урон', String(r.dmg));
+  statLine('Башни', String(r.towers));
+  statLine('Уровень', String(r.level));
+  statLine('Длительность', fmtTime(r.duration));
+  card.append(stats);
+  wrap.append(card);
+  const btns = el('div', 'menu-buttons');
+  btns.append(
+    btn('Ещё игру', 'primary', () => startQueue()),
+    btn('В меню', '', () => showMenu()),
+  );
+  wrap.append(btns);
+  appEl.append(wrap);
+}
+
+// ── ЭКРАН: лидерборд ─────────────────────────────────────────
+function showLeaderboard() {
+  current = 'leaderboard';
+  updateLeaderboardLive();
+  clearApp();
+  const wrap = el('div', 'screen leaderboard-screen');
+  wrap.append(el('h2', 'screen-title', 'Лидерборд'));
+  const list = el('div', 'leaderboard-list');
+  for (let i = 0; i < profile.leaderboard.length; i++) {
+    const e = profile.leaderboard[i];
+    const row = el('div', `leader-row ${e.you ? 'you' : ''}`);
+    row.append(el('span', 'lb-rank', `#${i + 1}`));
+    row.append(el('span', 'lb-name', e.name + (e.you ? ' (вы)' : '')));
+    row.append(el('span', 'lb-rating', `${e.rating} XP`));
+    row.append(el('span', 'lb-wr', `${e.wins}/${e.games}`));
+    list.append(row);
+  }
+  wrap.append(list);
+  wrap.append(btn('Назад', 'back-btn', () => showMenu()));
+  appEl.append(wrap);
+}
+function updateLeaderboardLive() {
+  // дрейф рейтинга ботов
+  for (const e of profile.leaderboard) {
+    if (!e.you) {
+      e.rating = clamp(e.rating + Math.floor(Math.random() * 40 - 20), 100, 2300);
+    }
+  }
+  profile.leaderboard.sort((a, b) => b.rating - a.rating);
+  saveProfile(profile);
+}
+
+// ── ЭКРАН: история ───────────────────────────────────────────
+function showHistory() {
+  current = 'history';
+  clearApp();
+  const wrap = el('div', 'screen history-screen');
+  wrap.append(el('h2', 'screen-title', 'История матчей'));
+  const list = el('div', 'history-list');
+  if (profile.history.length === 0) {
+    list.append(el('div', 'empty', 'Матчей пока нет. Сыграйте первую игру!'));
+  }
+  for (const m of profile.history) {
+    const row = el('div', `history-row ${m.win ? 'win' : 'lose'}`);
+    row.append(el('span', 'hist-result', m.win ? 'Победа' : 'Поражение'));
+    row.append(el('span', 'hist-map', m.mapName));
+    row.append(el('span', 'hist-char', charById(m.charId).name));
+    row.append(el('span', 'hist-kda', `${m.kills}/${m.deaths}/${m.assists}`));
+    if (m.mode === 'ranked') {
+      row.append(el('span', `hist-delta ${m.delta >= 0 ? 'pos' : 'neg'}`, `${m.delta >= 0 ? '+' : ''}${m.delta}`));
+    }
+    list.append(row);
+  }
+  wrap.append(list);
+  wrap.append(btn('Назад', 'back-btn', () => showMenu()));
+  appEl.append(wrap);
+}
+
+// ── ИНИЦИАЛИЗАЦИЯ ────────────────────────────────────────────
+function init() {
+  appEl = document.getElementById('app')!;
+  input = new Input(settings);
+  input.attach();
+  window.addEventListener('resize', () => {
+    if (rig) rig.resize();
+  });
+  // сброс профиля при ошибке
+  try {
+    profile = loadProfile();
+  } catch {
+    profile = defaultProfile();
+  }
+  showMenu();
+}
+
+// экспортируем для тестов
+export { init, Sim, think, Renderer, createScene, loadProfile, saveProfile, recordMatch, CHARACTERS, MAPS, buildHud, matchLoop };
+export type { Screen };
+export { audio, Input, loadSettings, saveSettings, keyLabel, type Settings };
+export { rankOf, rankInfo, RANKS };
+
+// запуск
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}

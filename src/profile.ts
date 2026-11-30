@@ -1,24 +1,24 @@
 // ─────────────────────────────────────────────────────────────
-//  ПИК-ПИК: профиль игрока, рейтинг (ELO), лидерборд, история
+//  ПИК-ПИК 3D: профиль игрока, рейтинг (ELO для 5×5), история
 // ─────────────────────────────────────────────────────────────
 import { BOT_NAMES, BOT_TAGS, START_RATING, charById } from './game/data';
-import { clamp, pick, randInt } from './game/core';
-
-export type Mode = 'ffa' | 'duel' | 'training';
+import { pick, randInt, clamp } from './game/core';
 
 export interface MatchRecord {
   t: number;
-  mode: Mode;
+  mode: 'ranked' | 'training';
   mapId: string;
   mapName: string;
-  place: number;
-  players: number;
-  kos: number;
+  win: boolean;
+  kills: number;
   deaths: number;
+  assists: number;
+  dmg: number;
+  towers: number;
   delta: number;
   rating: number;
   charId: string;
-  win: boolean;
+  duration: number;
 }
 
 export interface LeaderEntry {
@@ -30,12 +30,6 @@ export interface LeaderEntry {
   you?: boolean;
 }
 
-export interface Settings {
-  sfx: boolean;
-  music: boolean;
-  shake: boolean;
-}
-
 export interface Profile {
   v: number;
   name: string;
@@ -43,182 +37,115 @@ export interface Profile {
   peak: number;
   wins: number;
   games: number;
-  kos: number;
+  kills: number;
   deaths: number;
   charId: string;
-  mode: 'ffa' | 'duel';
-  charStats: Record<string, { games: number; kos: number; wins: number }>;
-  preferredMaps: string[];
+  charStats: Record<string, { games: number; kills: number; wins: number }>;
   history: MatchRecord[];
   leaderboard: LeaderEntry[];
-  settings: Settings;
   createdAt: number;
 }
 
-const KEY = 'pikpik.profile.v1';
-const ADJECTIVES = ['Быстрый', 'Злой', 'Милый', 'Толстый', 'Хитрый', 'Сонный', 'Дикий', 'Плюшевый'];
-
-const randName = (used: Set<string>) => {
-  for (let i = 0; i < 60; i++) {
-    const n = `${pick(ADJECTIVES)}${pick(['Гусь', 'Кот', 'Ворон', 'Кура', 'Ёж', 'Пёс', 'Краб', 'Филин'])}${randInt(10, 999)}`;
-    if (!used.has(n)) {
-      used.add(n);
-      return n;
-    }
-  }
-  const n = `Игрок${randInt(1000, 9999)}`;
-  used.add(n);
-  return n;
-};
-
-const genLeaderboard = (rating: number): LeaderEntry[] => {
-  const used = new Set<string>();
-  const out: LeaderEntry[] = [];
-  for (let i = 0; i < 19; i++) {
-    const spread = (i - 9.5) * 46;
-    out.push({
-      name: chanceTag() ? `${pick(BOT_TAGS)} ${pick(BOT_NAMES)}` : pick(BOT_NAMES),
-      rating: Math.max(420, Math.round(rating + spread + randInt(-30, 30))),
-      wins: randInt(3, 220),
-      games: 0,
-      charId: pick(Object.keys(CHAR_IDS)),
-    });
-  }
-  for (const e of out) e.games = e.wins + randInt(2, 120);
-  out.push({ name: randName(used), rating: rating + randInt(-40, 40), wins: randInt(5, 60), games: 0, charId: 'chicken' });
-  for (const e of out) if (!e.games) e.games = e.wins + randInt(2, 60);
-  return out.sort((a, b) => b.rating - a.rating).slice(0, 20);
-};
-
-const chanceTag = () => Math.random() < 0.35;
-const CHAR_IDS = ['chicken', 'raven', 'penguin', 'owl', 'parrot', 'duck', 'woodpecker', 'flamingo', 'capybara', 'raccoon', 'cat', 'frog'];
+export const PROFILE_KEY = 'pikpik.profile.v1';
+const ADJECTIVES = ['Быстрый', 'Злой', 'Милый', 'Толстый', 'Хитрый', 'Сонный', 'Дикий', 'Плюшевый', 'Отважный', 'Пушистый'];
 
 export function defaultProfile(): Profile {
+  const name = `${pick(ADJECTIVES)} ${pick(BOT_NAMES).replace(/_/g, ' ')}`;
   const p: Profile = {
     v: 1,
-    name: '',
+    name,
     rating: START_RATING,
     peak: START_RATING,
     wins: 0,
     games: 0,
-    kos: 0,
+    kills: 0,
     deaths: 0,
     charId: 'chicken',
-    mode: 'ffa',
     charStats: {},
-    preferredMaps: [],
     history: [],
-    leaderboard: genLeaderboard(START_RATING),
-    settings: { sfx: true, music: true, shake: true },
+    leaderboard: [],
     createdAt: Date.now(),
   };
+  seedLeaderboard(p);
   return p;
+}
+
+function seedLeaderboard(p: Profile) {
+  const names = [...BOT_NAMES].sort(() => Math.random() - 0.5).slice(0, 20);
+  p.leaderboard = names.map((n) => {
+    const games = randInt(5, 80);
+    const wins = randInt(0, games);
+    return { name: n, rating: 1700 - randInt(0, 800), wins, games, charId: 'chicken' };
+  });
+  p.leaderboard.sort((a, b) => b.rating - a.rating);
 }
 
 export function loadProfile(): Profile {
   try {
-    const raw = localStorage.getItem(KEY);
-    if (!raw) return defaultProfile();
-    const parsed = JSON.parse(raw) as Partial<Profile>;
-    const base = defaultProfile();
-    return {
-      ...base,
-      ...parsed,
-      settings: { ...base.settings, ...(parsed.settings ?? {}) },
-      charStats: parsed.charStats ?? {},
-      history: parsed.history ?? [],
-      leaderboard: parsed.leaderboard?.length ? parsed.leaderboard : base.leaderboard,
-      preferredMaps: parsed.preferredMaps ?? [],
-    };
+    const raw = localStorage.getItem(PROFILE_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<Profile>;
+      const d = defaultProfile();
+      const merged: Profile = { ...d, ...p, charStats: p.charStats ?? {}, history: p.history ?? [], leaderboard: p.leaderboard?.length ? p.leaderboard : d.leaderboard };
+      return merged;
+    }
   } catch {
-    return defaultProfile();
+    /* ignore */
   }
+  return defaultProfile();
 }
 
 export function saveProfile(p: Profile) {
   try {
-    localStorage.setItem(KEY, JSON.stringify(p));
+    localStorage.setItem(PROFILE_KEY, JSON.stringify(p));
   } catch {
-    /* приватный режим — молча игнорируем */
+    /* ignore */
   }
 }
 
-export const randomName = () => {
-  const used = new Set<string>();
-  return randName(used);
-};
-
-/** Ожидаемый результат по ELO против среднего рейтинга соперников */
 export const expectedScore = (rating: number, oppRating: number) => 1 / (1 + Math.pow(10, (oppRating - rating) / 400));
 
-export interface EloResult {
-  delta: number;
-  rating: number;
-  expected: number;
+export function eloDelta(p: Profile, oppRatings: number[], win: boolean, K = 34): number {
+  const opp = oppRatings.length ? oppRatings.reduce((a, b) => a + b, 0) / oppRatings.length : START_RATING;
+  const exp = expectedScore(p.rating, opp);
+  return Math.round(K * ((win ? 1 : 0) - exp));
 }
 
-/** score: 1 = победа, 0.6/0.3/0 — места в FFA */
-export function applyElo(p: Profile, oppRatings: number[], score: number, K = 34): EloResult {
-  const avg = oppRatings.length ? oppRatings.reduce((a, b) => a + b, 0) / oppRatings.length : p.rating;
-  const expected = expectedScore(p.rating, avg);
-  const delta = Math.round(K * (score - expected));
-  const rating = Math.max(100, p.rating + delta);
-  return { delta: rating - p.rating, rating, expected };
+export function recordMatch(p: Profile, rec: Omit<MatchRecord, 't' | 'rating'>): Profile {
+  const delta = rec.mode === 'ranked' ? rec.delta : 0;
+  const rating = clamp(p.rating + delta, 0, 9999);
+  const cs = p.charStats[rec.charId] ?? { games: 0, kills: 0, wins: 0 };
+  cs.games += 1;
+  cs.kills += rec.kills;
+  if (rec.win) cs.wins += 1;
+  const np: Profile = {
+    ...p,
+    rating,
+    peak: Math.max(p.peak, rating),
+    games: p.games + (rec.mode === 'ranked' ? 1 : 0),
+    wins: p.wins + (rec.mode === 'ranked' && rec.win ? 1 : 0),
+    kills: p.kills + rec.kills,
+    deaths: p.deaths + rec.deaths,
+    charStats: { ...p.charStats, [rec.charId]: cs },
+    history: [{ ...rec, t: Date.now(), rating }, ...p.history].slice(0, 24),
+  };
+  updateLeaderboard(np);
+  return np;
 }
 
-/** Возвращает место игрока (1 = первый) и нормированный счёт для ELO */
-export function scoreForPlace(place: number, total: number) {
-  if (total <= 1) return 1;
-  const t = (place - 1) / (total - 1); // 0..1
-  return 1 - t * 0.85;
-}
-
-export function recordMatch(
-  p: Profile,
-  r: {
-    mode: Mode;
-    mapId: string;
-    mapName: string;
-    place: number;
-    players: number;
-    kos: number;
-    deaths: number;
-    delta: number;
-    rating: number;
-    win: boolean;
-  },
-) {
-  p.history.unshift({ t: Date.now(), ...r, charId: p.charId });
-  if (p.history.length > 24) p.history.length = 24;
-  p.games++;
-  p.kos += r.kos;
-  p.deaths += r.deaths;
-  if (r.win) p.wins++;
-  p.rating = r.rating;
-  p.peak = Math.max(p.peak, r.rating);
-  const cs = p.charStats[p.charId] ?? { games: 0, kos: 0, wins: 0 };
-  cs.games++;
-  cs.kos += r.kos;
-  if (r.win) cs.wins++;
-  p.charStats[p.charId] = cs;
-  updateLeaderboard(p);
-  saveProfile(p);
-}
-
+/** лидерборд живёт своей жизнью: боты играют матчи, рейтинг плывёт */
 export function updateLeaderboard(p: Profile) {
-  const list = p.leaderboard.filter((e) => !e.you);
-  // лёгкий «дрейф» рейтинга ботов, чтобы таблица жила
-  for (const e of list) e.rating = clamp(e.rating + randInt(-14, 14), 380, 2600);
-  list.push({ name: p.name || 'Вы', rating: p.rating, wins: p.wins, games: p.games, charId: p.charId, you: true });
-  list.sort((a, b) => b.rating - a.rating);
-  p.leaderboard = list.slice(0, 20);
-  const idx = p.leaderboard.findIndex((e) => e.you);
-  if (idx < 0) {
-    // игрок выпал из топ-20 — всё равно показываем его строчку в конце
-    p.leaderboard.push({ name: p.name || 'Вы', rating: p.rating, wins: p.wins, games: p.games, charId: p.charId, you: true });
-  }
+  const lb = p.leaderboard.map((e) => (e.you ? e : { ...e, games: e.games + randInt(0, 2), rating: clamp(e.rating + randInt(-25, 25), 100, 2300) }));
+  lb.forEach((e) => {
+    if (!e.you && e.wins < e.games) e.wins = Math.max(0, Math.min(e.games, e.wins + randInt(0, 2)));
+  });
+  const you: LeaderEntry = { name: p.name, rating: p.rating, wins: p.wins, games: p.games, charId: p.charId, you: true };
+  const others = lb.filter((e) => !e.you).sort((a, b) => b.rating - a.rating).slice(0, 24);
+  p.leaderboard = [...others, you].sort((a, b) => b.rating - a.rating).slice(0, 25);
 }
 
 export const winRate = (p: Profile) => (p.games ? Math.round((p.wins / p.games) * 100) : 0);
-export const kd = (p: Profile) => (p.deaths ? (p.kos / p.deaths).toFixed(2) : p.kos.toFixed(2));
+export const kd = (p: Profile) => (p.deaths ? (p.kills / p.deaths).toFixed(2) : p.kills.toFixed(2));
+export const randomName = () => `${pick(ADJECTIVES)} ${pick(BOT_NAMES).replace(/_/g, ' ')}`;
+export const randomTag = () => pick(BOT_TAGS);
 export { charById };
