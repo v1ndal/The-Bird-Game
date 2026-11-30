@@ -20,6 +20,8 @@ npm run build
 npm run preview
 ```
 
+> **Про предупреждения при `npm install`.** В `package.json` уже прописан `allowScripts` для `esbuild` (его postinstall-скрипт нужен vite и tsx), поэтому на npm 11+ не будет варнинга `install-scripts ... not yet covered by allowScripts`. Если после обновления зависимостей предупреждение появится снова — выполни `npm install-scripts approve <pkg>`. Все зависимости — только dev-инструменты (vite, tsx, typescript, jsdom, @napi-rs/canvas, шрифты), в рантайме игры ничего не исполняется, `npm audit` чистый.
+
 ## 🎮 Управление
 
 | Действие | Клавиши |
