@@ -92,7 +92,7 @@ function showMenu() {
     btn('История матчей', '', () => showHistory()),
   );
   wrap.append(buttons);
-  const footer = el('div', 'menu-footer', 'WASD — движение · ЛКМ — атака · Q/E — способности · ПКМ — камера · Esc — пауза');
+  const footer = el('div', 'menu-footer', 'WASD — движение · мышь — прицел · Space — атака · Q/E — способности · колёсико — зум · Esc — пауза');
   wrap.append(footer);
   appEl.append(wrap);
   input.endFrame();
@@ -549,7 +549,10 @@ function startMatch(cfg: MatchConfig) {
   appEl.append(canvasWrap, minimapCanvas, hud);
   // инициализируем аудио
   ensureAudio();
-  input = new Input(settings);
+  // переиспользуем уже привязанный к окну ввод (attach был в init),
+  // просто синхронизируем настройки и сбрасываем накопленные нажатия
+  input.settings = settings;
+  input.flush();
   // сцена
   rig = createScene(cfg.map, buildLayoutCached(cfg.map), canvas, settings.quality);
   sim = new Sim(cfg);
@@ -594,7 +597,7 @@ function buildHud(): HTMLElement {
   bottom.append(abBox);
   hud.append(bottom);
   // подсказка
-  const hint = el('div', 'hud-hint', 'WASD двигаться · ЛКМ атака · Q/E способности · ПКМ камера · Esc пауза');
+  const hint = el('div', 'hud-hint', 'WASD движение · мышь прицел · Space атака · Q/E способности · колёсико зум · Esc пауза');
   hud.append(hint);
   return hud;
 }
@@ -688,23 +691,15 @@ function matchLoop(now: number) {
   dt = Math.min(dt, 0.05);
   // ввод
   const p = sim.player;
+  const wasAttackT = p ? p.attackT : 0;
   if (p && p.alive) {
     const axis = input.moveAxis();
-    // движение в системе координат камеры
-    const cam = renderer.cam;
-    const cosY = Math.cos(cam.yaw);
-    const sinY = Math.sin(cam.yaw);
-    // forward = (-cosY*?, ...), проецируем ось на мир
-    const forwardX = -sinY;
-    const forwardZ = -cosY;
-    const rightX = cosY;
-    const rightZ = -sinY;
-    const mx = axis.x * rightX + axis.y * forwardX;
-    const mz = axis.x * rightZ + axis.y * forwardZ;
-    sim.input.moveX = mx;
-    sim.input.moveZ = mz;
-    // прицел: проекция мыши на землю
-    const aim = cam.worldFromScreen(input.mouseX * 2 - 1, -(input.mouseY * 2 - 1), 0, sim.layout.S);
+    // камера зафиксирована сверху: экранные оси = мировые
+    // W (axis.y+) → -z (вверх по экрану), D (axis.x+) → +x (вправо)
+    sim.input.moveX = axis.x;
+    sim.input.moveZ = -axis.y;
+    // прицел мышью на землю (как в доте: куда указываешь — туда бьёшь)
+    const aim = renderer.cam.worldFromScreen(input.mouseX * 2 - 1, -(input.mouseY * 2 - 1), 0, sim.layout.S);
     sim.input.aimX = aim.x;
     sim.input.aimZ = aim.z;
     sim.input.attack = input.isDown('attack');
@@ -719,14 +714,10 @@ function matchLoop(now: number) {
   if (input.justPressed('pause')) {
     togglePause();
   }
-  // камера
-  if (input.isDown('cam') || input.mouseDX !== 0) {
-    renderer.cam.drag(input.mouseDX, 0);
-  }
+  // камера: только зум колёсиком, вид зафиксирован сверху над игроком
   if (input.wheel !== 0) {
     renderer.cam.zoom(input.wheel);
   }
-  // фокус камеры на игроке
   if (p) {
     renderer.cam.follow(p.x, p.z, 1.2);
   }
@@ -734,14 +725,27 @@ function matchLoop(now: number) {
   // симуляция
   if (!paused) {
     sim.update(dt, think);
-    // звук по событиям
+    // звук: только связанный с игроком, чтобы не захлёбывался от миньонов
+    const pid = p ? p.id : -1;
     for (const ev of sim.events) {
-      if (ev.type === 'hit') audio.play('hit');
-      else if (ev.type === 'death' && ev.hero) audio.play('ko');
-      else if (ev.type === 'cast') audio.play('ability');
-      else if (ev.type === 'towerDown') audio.play('tower');
-      else if (ev.type === 'levelup') audio.play('levelup');
-      else if (ev.type === 'projectileHit' && ev.aoe > 0) audio.play('boom');
+      if (ev.type === 'hit') {
+        if (ev.targetId === pid) audio.play('hurt');
+      } else if (ev.type === 'death' && ev.hero) {
+        if (ev.playerKill || ev.playerDeath) audio.play('ko');
+      } else if (ev.type === 'cast') {
+        if (ev.unitId === pid) audio.play('ability');
+      } else if (ev.type === 'towerDown') {
+        audio.play('tower');
+      } else if (ev.type === 'levelup') {
+        if (ev.unitId === pid) audio.play('levelup');
+      } else if (ev.type === 'projectileHit' && ev.aoe > 0) {
+        // взрывы только рядом с игроком
+        if (p && dist2(ev.x, ev.z, p.x, p.z) < 400) audio.play('boom');
+      }
+    }
+    // звук своей атаки: attackT резко вырос → только что выстрелил
+    if (p && p.alive && p.attackT > wasAttackT + 0.01) {
+      audio.play(p.stats.attackType === 'ranged' ? 'shoot' : 'peck');
     }
     renderer.consumeEvents();
     renderer.updateEffects(dt);
@@ -755,6 +759,12 @@ function matchLoop(now: number) {
     }
   }
   input.endFrame();
+}
+
+function dist2(ax: number, az: number, bx: number, bz: number): number {
+  const dx = ax - bx;
+  const dz = az - bz;
+  return dx * dx + dz * dz;
 }
 
 function togglePause() {

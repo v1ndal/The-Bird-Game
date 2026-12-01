@@ -28,8 +28,8 @@ const mat = (color: string, opts: { flat?: boolean; emissive?: string; emissiveI
   return m;
 };
 
-const sphereGeo = (rx: number, ry: number, rz: number, seg = 12) => {
-  const g = new THREE.SphereGeometry(1, seg, Math.max(6, Math.floor(seg * 0.7)));
+const sphereGeo = (rx: number, ry: number, rz: number, seg = 24) => {
+  const g = new THREE.SphereGeometry(1, seg, Math.max(10, Math.floor(seg * 0.7)));
   g.scale(rx, ry, rz);
   return g;
 };
@@ -44,39 +44,50 @@ function bodyDims(look: Look): [number, number, number] {
   }
 }
 
-function makeEyes(head: THREE.Group, look: Look) {
-  const eyeR = 0.13 * look.eyeSize;
-  const whiteMat = mat('#ffffff', { rough: 0.3 });
-  const pupilMat = mat('#1a1a22', { rough: 0.2 });
-  const off = 0.35;
+function makeEyes(head: THREE.Group, look: Look, headR: number) {
+  const eyeR = 0.17 * look.eyeSize;
+  const whiteMat = mat('#ffffff', { rough: 0.25 });
+  const pupilMat = mat('#101018', { rough: 0.15 });
+  // глаза на верхне-передней части головы — видны сверху
+  const off = headR * 0.62;
+  const ey = headR * 0.55;
+  const ez = headR * 0.62;
   for (const sx of [-1, 1]) {
-    const w = new THREE.Mesh(new THREE.SphereGeometry(eyeR, 8, 6), whiteMat);
-    w.position.set(sx * off, 0.18, look.kind === 'beast' ? 0.55 : 0.7);
+    // белок — чуть сплюснутая полусфера, торчит наружу
+    const wGeo = new THREE.SphereGeometry(eyeR, 16, 10);
+    const w = new THREE.Mesh(wGeo, whiteMat);
+    w.position.set(sx * off, ey, ez);
+    w.scale.set(1, 1.05, 0.8);
     head.add(w);
-    const p = new THREE.Mesh(new THREE.SphereGeometry(eyeR * 0.55, 6, 5), pupilMat);
-    p.position.set(sx * off, 0.18, look.kind === 'beast' ? 0.62 : 0.78);
+    // зрачок — тёмный, спереди белка
+    const p = new THREE.Mesh(new THREE.SphereGeometry(eyeR * 0.62, 12, 8), pupilMat);
+    p.position.set(sx * off, ey, ez + eyeR * 0.55);
     head.add(p);
+    // блик-подсветка (маленький белый шарик на зрачке)
+    const shine = new THREE.Mesh(new THREE.SphereGeometry(eyeR * 0.2, 6, 5), mat('#ffffff', { rough: 0 }));
+    shine.position.set(sx * off - eyeR * 0.18, ey + eyeR * 0.22, ez + eyeR * 0.7);
+    head.add(shine);
   }
 }
 
-function makeBeak(head: THREE.Group, look: Look) {
+function makeBeak(head: THREE.Group, look: Look, headR: number) {
   if (look.kind === 'beast') {
-    // морда-нос: маленький шарик
-    const nose = new THREE.Mesh(sphereGeo(0.22, 0.18, 0.22, 8), mat(look.beak));
-    nose.position.set(0, -0.05, 0.7);
+    // морда-нос: маленький шарик спереди
+    const nose = new THREE.Mesh(sphereGeo(0.22, 0.18, 0.22, 12), mat(look.beak));
+    nose.position.set(0, -0.05 * headR, headR * 1.05);
     head.add(nose);
     return;
   }
-  const g = new THREE.ConeGeometry(0.18, 0.55, 6);
+  const g = new THREE.ConeGeometry(0.18, 0.55, 8);
   g.rotateX(Math.PI / 2);
   const beak = new THREE.Mesh(g, mat(look.beak, { rough: 0.4 }));
-  beak.position.set(0, -0.05, 0.85);
+  beak.position.set(0, -0.05 * headR, headR * 1.1);
   head.add(beak);
   // нижняя часть клюва
-  const g2 = new THREE.ConeGeometry(0.16, 0.4, 6);
+  const g2 = new THREE.ConeGeometry(0.16, 0.4, 8);
   g2.rotateX(Math.PI / 2);
   const lower = new THREE.Mesh(g2, mat(look.beak, { rough: 0.45 }));
-  lower.position.set(0, -0.16, 0.78);
+  lower.position.set(0, -0.18 * headR, headR * 1.0);
   lower.scale.y = 0.6;
   head.add(lower);
 }
@@ -85,17 +96,17 @@ function makeCrest(head: THREE.Group, look: Look) {
   switch (look.crest) {
     case 'comb': {
       const g = new THREE.BoxGeometry(0.16, 0.4, 0.5);
-      const c = new THREE.Mesh(g, mat(look.accent, { flat: true }));
-      c.position.set(0, 0.5, 0.05);
+      const c = new THREE.Mesh(g, mat(look.accent));
+      c.position.set(0, 0.95, 0.05);
       c.rotation.x = -0.15;
       head.add(c);
       break;
     }
     case 'feather': {
       for (let i = -1; i <= 1; i++) {
-        const g = new THREE.ConeGeometry(0.08, 0.5, 5);
+        const g = new THREE.ConeGeometry(0.08, 0.5, 6);
         const f = new THREE.Mesh(g, mat(look.accent));
-        f.position.set(i * 0.12, 0.45, -0.05);
+        f.position.set(i * 0.12, 0.9, -0.05);
         f.rotation.z = i * 0.25;
         head.add(f);
       }
@@ -104,9 +115,9 @@ function makeCrest(head: THREE.Group, look: Look) {
     case 'crown': {
       for (let i = 0; i < 5; i++) {
         const a = (i / 4 - 0.5) * 1.4;
-        const g = new THREE.ConeGeometry(0.07, 0.35, 4);
+        const g = new THREE.ConeGeometry(0.07, 0.35, 5);
         const spike = new THREE.Mesh(g, mat(look.accent, { emissive: look.accent, emissiveIntensity: 0.15 }));
-        spike.position.set(Math.sin(a) * 0.3, 0.45, Math.cos(a) * 0.05);
+        spike.position.set(Math.sin(a) * 0.3, 0.9, Math.cos(a) * 0.05);
         spike.rotation.z = -a * 0.5;
         head.add(spike);
       }
@@ -115,41 +126,41 @@ function makeCrest(head: THREE.Group, look: Look) {
   }
 }
 
-function makeEars(head: THREE.Group, look: Look) {
+function makeEars(head: THREE.Group, look: Look, headR: number) {
   if (look.ears === 'none') return;
-  const off = 0.4;
+  const off = headR * 0.78;
   switch (look.ears) {
     case 'cat':
       for (const sx of [-1, 1]) {
-        const g = new THREE.ConeGeometry(0.16, 0.45, 4);
+        const g = new THREE.ConeGeometry(0.16, 0.45, 6);
         const e = new THREE.Mesh(g, mat(look.body));
-        e.position.set(sx * off, 0.5, -0.1);
+        e.position.set(sx * off, headR * 0.95, -0.1 * headR);
         e.rotation.z = sx * 0.4;
         head.add(e);
       }
       break;
     case 'round':
       for (const sx of [-1, 1]) {
-        const e = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 6), mat(look.body));
-        e.position.set(sx * off, 0.42, -0.05);
+        const e = new THREE.Mesh(new THREE.SphereGeometry(0.2, 12, 8), mat(look.body));
+        e.position.set(sx * off, headR * 0.8, -0.05 * headR);
         e.scale.y = 0.7;
         head.add(e);
       }
       break;
     case 'tuft':
       for (const sx of [-1, 1]) {
-        const g = new THREE.ConeGeometry(0.1, 0.4, 4);
+        const g = new THREE.ConeGeometry(0.1, 0.4, 6);
         const e = new THREE.Mesh(g, mat(look.accent));
-        e.position.set(sx * off, 0.5, 0);
+        e.position.set(sx * off, headR * 0.95, 0);
         e.rotation.z = sx * 0.5;
         head.add(e);
       }
       break;
     case 'horns':
       for (const sx of [-1, 1]) {
-        const g = new THREE.ConeGeometry(0.08, 0.5, 5);
+        const g = new THREE.ConeGeometry(0.08, 0.5, 6);
         const e = new THREE.Mesh(g, mat(look.beak, { rough: 0.3 }));
-        e.position.set(sx * 0.3, 0.45, -0.15);
+        e.position.set(sx * 0.6 * headR, headR * 0.85, -0.15 * headR);
         e.rotation.z = sx * 0.7;
         head.add(e);
       }
@@ -163,7 +174,7 @@ function makeTail(root: THREE.Group, look: Look) {
     case 'fan': {
       const g = new THREE.ConeGeometry(0.6, 0.3, 5);
       g.rotateX(-Math.PI / 2);
-      const t = new THREE.Mesh(g, mat(look.accent, { flat: true }));
+      const t = new THREE.Mesh(g, mat(look.accent));
       t.position.set(0, 0, z);
       t.scale.set(1, 0.3, 1);
       root.add(t);
@@ -199,7 +210,7 @@ function makeTail(root: THREE.Group, look: Look) {
     }
     case 'flat': {
       const g = new THREE.BoxGeometry(0.6, 0.08, 0.5);
-      const t = new THREE.Mesh(g, mat(look.accent, { flat: true }));
+      const t = new THREE.Mesh(g, mat(look.accent));
       t.position.set(0, 0.1, z);
       root.add(t);
       break;
@@ -260,26 +271,27 @@ export function buildCharacter(def: CharacterDef): CharModel {
   const s = look.scale;
   const root = new THREE.Group();
   const [bx, by, bz] = bodyDims(look);
-  const body = new THREE.Mesh(sphereGeo(bx * 0.9 * s, by * 0.75 * s, bz * 0.9 * s, 14), mat(look.body, { flat: look.shape === 'round' }));
+  // гладкое тело без flat-шейдинга
+  const body = new THREE.Mesh(sphereGeo(bx * 0.9 * s, by * 0.75 * s, bz * 0.9 * s, 24), mat(look.body));
   body.position.y = 0.4 * s;
   root.add(body);
   // брюшко
-  const belly = new THREE.Mesh(sphereGeo(bx * 0.7 * s, by * 0.55 * s, bz * 0.7 * s, 10), mat(look.belly));
+  const belly = new THREE.Mesh(sphereGeo(bx * 0.7 * s, by * 0.55 * s, bz * 0.7 * s, 20), mat(look.belly));
   belly.position.set(0, 0.25 * s, 0.35 * s);
   root.add(belly);
   // голова
   const head = new THREE.Group();
   const headY = look.neck === 'long' ? 1.2 * s : 0.75 * s;
   head.position.set(0, headY, look.shape === 'long' ? 0.6 * s : 0.45 * s);
-  const headR = look.kind === 'beast' ? 0.55 * s : 0.5 * s;
-  const headMesh = new THREE.Mesh(sphereGeo(headR, headR, headR * 0.95, 12), mat(look.body, { flat: look.shape === 'round' }));
+  const headR = look.kind === 'beast' ? 0.58 * s : 0.52 * s;
+  const headMesh = new THREE.Mesh(sphereGeo(headR, headR, headR * 0.95, 22), mat(look.body));
   head.add(headMesh);
-  makeEyes(head, look);
-  makeBeak(head, look);
+  makeEyes(head, look, headR);
+  makeBeak(head, look, headR);
   makeCrest(head, look);
-  makeEars(head, look);
+  makeEars(head, look, headR);
   if (look.mask) {
-    const mask = new THREE.Mesh(sphereGeo(headR * 1.02, headR * 0.6, headR * 1.02, 10), mat(look.accent));
+    const mask = new THREE.Mesh(sphereGeo(headR * 1.02, headR * 0.6, headR * 1.02, 18), mat(look.accent));
     mask.position.set(0, -0.05 * s, 0.1 * s);
     head.add(mask);
   }
@@ -305,8 +317,8 @@ function cached(key: string, geo: THREE.BufferGeometry): THREE.BufferGeometry {
 
 export function buildObstacle(kind: ObstacleKind, color: string, color2: string): THREE.Group {
   const g = new THREE.Group();
-  const m1 = mat(color, { flat: true, rough: 0.8 });
-  const m2 = mat(color2, { flat: true, rough: 0.8 });
+  const m1 = mat(color, { rough: 0.8 });
+  const m2 = mat(color2, { rough: 0.8 });
   switch (kind) {
     case 'tree': {
       const trunk = new THREE.Mesh(cached('tree-trunk', new THREE.CylinderGeometry(0.28, 0.4, 2.4, 6)), mat('#6b4a2a', { rough: 0.9 }));
