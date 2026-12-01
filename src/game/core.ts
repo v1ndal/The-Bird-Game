@@ -1,44 +1,24 @@
 // ─────────────────────────────────────────────────────────────
-//  ПИК-ПИК: базовые утилиты — математика, RNG, ввод, звук
+//  ПИК-ПИК 3D: базовые утилиты — математика, RNG, ввод с
+//  переназначаемыми клавишами, настройки, звук (WebAudio)
 // ─────────────────────────────────────────────────────────────
-
 export const TAU = Math.PI * 2;
-
 export const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 export const rand = (a = 0, b = 1) => a + Math.random() * (b - a);
 export const randInt = (a: number, b: number) => Math.floor(rand(a, b + 1));
 export const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(Math.random() * arr.length)];
 export const chance = (p: number) => Math.random() < p;
-
-export const dist2 = (ax: number, ay: number, bx: number, by: number) => {
-  const dx = ax - bx;
-  const dy = ay - by;
-  return dx * dx + dy * dy;
-};
-export const dist = (ax: number, ay: number, bx: number, by: number) => Math.sqrt(dist2(ax, ay, bx, by));
-
-export const angleTo = (ax: number, ay: number, bx: number, by: number) => Math.atan2(by - ay, bx - ax);
-
-/** Кратчайшая разница углов a-b в диапазоне (-PI, PI] */
+export const dist = (ax: number, az: number, bx: number, bz: number) => Math.hypot(bx - ax, bz - az);
 export const angleDiff = (a: number, b: number) => {
-  let d = (a - b) % TAU;
+  let d = (b - a) % TAU;
   if (d > Math.PI) d -= TAU;
   if (d < -Math.PI) d += TAU;
   return d;
 };
-
 export const angleLerp = (a: number, b: number, t: number) => a + angleDiff(b, a) * t;
-
-export const smoothstep = (t: number) => t * t * (3 - 2 * t);
 export const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
-export const easeOutBack = (t: number) => {
-  const c1 = 1.70158;
-  const c3 = c1 + 1;
-  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-};
 
-/** Детерминированный ГПСЧ (mulberry32) */
 export class RNG {
   private s: number;
   constructor(seed: number) {
@@ -59,286 +39,297 @@ export class RNG {
   pick<T>(arr: readonly T[]): T {
     return arr[Math.floor(this.next() * arr.length)];
   }
+  shuffle<T>(arr: T[]): T[] {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(this.next() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
 }
 
 // ── цвет ──────────────────────────────────────────────────────
 export function hexToRgb(hex: string): [number, number, number] {
-  const h = hex.replace('#', '');
-  const n = parseInt(h.length === 3 ? h.split('').map((c) => c + c).join('') : h, 16);
+  let h = hex.replace('#', '');
+  if (h.length === 3) h = h.split('').map((c) => c + c).join('');
+  const n = parseInt(h, 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
-export const rgba = (hex: string, a: number) => {
+export const rgbStr = (hex: string, a = 1) => {
   const [r, g, b] = hexToRgb(hex);
   return `rgba(${r},${g},${b},${a})`;
 };
-/** amt > 0 — светлее, amt < 0 — темнее */
-export function shade(hex: string, amt: number): string {
+export const shade = (hex: string, amt: number): string => {
   const [r, g, b] = hexToRgb(hex);
-  const f = (c: number) => clamp(Math.round(amt > 0 ? c + (255 - c) * amt : c * (1 + amt)), 0, 255);
+  const f = (c: number) => clamp(Math.round(c + (amt > 0 ? (255 - c) * amt : c * amt)), 0, 255);
   return `rgb(${f(r)},${f(g)},${f(b)})`;
-}
-export const mixHex = (a: string, b: string, t: number) => {
+};
+export const mixHex = (a: string, b: string, t: number): string => {
   const [r1, g1, b1] = hexToRgb(a);
   const [r2, g2, b2] = hexToRgb(b);
-  const f = (x: number, y: number) => Math.round(lerp(x, y, t));
-  return `rgb(${f(r1, r2)},${f(g1, g2)},${f(b1, b2)})`;
+  const f = (x: number, y: number) => clamp(Math.round(x + (y - x) * t), 0, 255);
+  return `#${[f(r1, r2), f(g1, g2), f(b1, b2)].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
 };
 
-// ── геометрия ────────────────────────────────────────────────
-export interface Rect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-export interface Circle {
-  x: number;
-  y: number;
-  r: number;
-}
-
-export const pointInRect = (px: number, py: number, r: Rect) =>
-  px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
-
-export const circleRectOverlap = (cx: number, cy: number, cr: number, r: Rect) => {
-  const nx = clamp(cx, r.x, r.x + r.w);
-  const ny = clamp(cy, r.y, r.y + r.h);
-  return dist2(cx, cy, nx, ny) < cr * cr;
+export const fmtTime = (s: number) => {
+  const m = Math.floor(s / 60);
+  const ss = Math.floor(s % 60);
+  return `${m}:${ss.toString().padStart(2, '0')}`;
+};
+export const plural = (n: number, one: string, few: string, many: string) => {
+  const a = Math.abs(n) % 100;
+  const b = a % 10;
+  if (a > 10 && a < 20) return many;
+  if (b > 1 && b < 5) return few;
+  if (b === 1) return one;
+  return many;
 };
 
-/** Выталкивает круг из прямоугольника (минимальное смещение). Возвращает true, если было пересечение. */
-export function resolveCircleRect(c: Circle, r: Rect): boolean {
-  const nx = clamp(c.x, r.x, r.x + r.w);
-  const ny = clamp(c.y, r.y, r.y + r.h);
-  let dx = c.x - nx;
-  let dy = c.y - ny;
-  let d2 = dx * dx + dy * dy;
-  if (d2 >= c.r * c.r) return false;
-  if (d2 < 1e-6) {
-    // центр внутри прямоугольника — выталкиваем через ближайшую грань
-    const left = c.x - r.x;
-    const right = r.x + r.w - c.x;
-    const top = c.y - r.y;
-    const bottom = r.y + r.h - c.y;
-    const m = Math.min(left, right, top, bottom);
-    if (m === left) c.x = r.x - c.r;
-    else if (m === right) c.x = r.x + r.w + c.r;
-    else if (m === top) c.y = r.y - c.r;
-    else c.y = r.y + r.h + c.r;
-    return true;
+// ── настройки (клавиши, графика, звук) ───────────────────────
+export type Quality = 'low' | 'medium' | 'high';
+export interface Settings {
+  attack: string;
+  ability1: string;
+  ability2: string;
+  quality: Quality;
+  music: number; // 0..1
+  sfx: number; // 0..1
+  sens: number; // чувствительность камеры 0.5..2
+}
+export const SETTINGS_KEY = 'pikpik.settings.v1';
+export const DEFAULT_SETTINGS: Settings = {
+  attack: 'Mouse0',
+  ability1: 'KeyQ',
+  ability2: 'KeyE',
+  quality: 'high',
+  music: 0.5,
+  sfx: 0.8,
+  sens: 1,
+};
+
+export function loadSettings(): Settings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    const p = JSON.parse(raw) as Partial<Settings>;
+    return { ...DEFAULT_SETTINGS, ...p };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
   }
-  const d = Math.sqrt(d2);
-  const push = c.r - d;
-  c.x += (dx / d) * push;
-  c.y += (dy / d) * push;
-  return true;
+}
+export function saveSettings(s: Settings) {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+  } catch {
+    /* ignore */
+  }
 }
 
-/** Пересечение отрезка с AABB (slab-метод). Возвращает t входа или Infinity. */
-export function rayRect(ox: number, oy: number, dx: number, dy: number, r: Rect): number {
-  let tmin = -Infinity;
-  let tmax = Infinity;
-  const axes: [number, number, number, number][] = [
-    [ox, dx, r.x, r.x + r.w],
-    [oy, dy, r.y, r.y + r.h],
-  ];
-  for (const [o, d, lo, hi] of axes) {
-    if (Math.abs(d) < 1e-8) {
-      if (o < lo || o > hi) return Infinity;
-    } else {
-      let t1 = (lo - o) / d;
-      let t2 = (hi - o) / d;
-      if (t1 > t2) [t1, t2] = [t2, t1];
-      tmin = Math.max(tmin, t1);
-      tmax = Math.min(tmax, t2);
-      if (tmin > tmax) return Infinity;
-    }
-  }
-  return tmax < 0 ? Infinity : Math.max(tmin, 0);
+/** Человекочитаемое имя клавиши/кнопки */
+export function keyLabel(code: string): string {
+  if (code.startsWith('Mouse')) return ['ЛКМ', 'ПКМ', 'СКМ', 'М4', 'М5'][parseInt(code.slice(5), 10)] ?? code;
+  const map: Record<string, string> = {
+    Space: 'Пробел', ShiftLeft: 'Shift', ShiftRight: 'R Shift', ControlLeft: 'Ctrl', ControlRight: 'R Ctrl', AltLeft: 'Alt', AltRight: 'R Alt',
+    Escape: 'Esc', Tab: 'Tab', CapsLock: 'Caps', Enter: 'Enter', Backspace: 'Backspace',
+    ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+    Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backslash: '\\',
+  };
+  if (map[code]) return map[code];
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  if (code.startsWith('Numpad')) return 'Num ' + code.slice(6);
+  return code;
 }
 
 // ── ввод ──────────────────────────────────────────────────────
-export interface InputState {
-  /** направление движения, нормировано или ноль */
-  mx: number;
-  my: number;
-  /** цель прицела в координатах экрана */
-  aimX: number;
-  aimY: number;
-  peck: boolean;
-  ability: boolean;
-  pause: boolean;
-  touch: boolean;
-}
+export type Action = 'up' | 'down' | 'left' | 'right' | 'attack' | 'ab1' | 'ab2' | 'pause' | 'cam';
+const MOVE_MAP: Record<Action, string[]> = {
+  up: ['KeyW', 'ArrowUp'],
+  down: ['KeyS', 'ArrowDown'],
+  left: ['KeyA', 'ArrowLeft'],
+  right: ['KeyD', 'ArrowRight'],
+  attack: [],
+  ab1: [],
+  ab2: [],
+  pause: ['Escape', 'KeyP'],
+  cam: ['Mouse2'],
+};
 
 export class Input {
-  keys = new Set<string>();
-  mouse = { x: 0, y: 0, down: false, rdown: false, inside: false };
-  /** джойстик для тач-устройств */
-  stick = { active: false, id: -1, ox: 0, oy: 0, dx: 0, dy: 0 };
-  btn = { peck: false, ability: false };
-  touchUsed = false;
+  settings: Settings;
+  private down = new Set<string>();
   private pressed = new Set<string>();
-  private el: HTMLElement;
-  onPause: (() => void) | null = null;
+  private released = new Set<string>();
+  /** координаты мыши в окне (0..1) */
+  mouseX = 0.5;
+  mouseY = 0.5;
+  /** накопленное движение мыши для поворота камеры (px) */
+  mouseDX = 0;
+  wheel = 0;
+  /** захват следующей клавиши (для настроек) */
+  capture: ((code: string) => void) | null = null;
+  private el: HTMLElement | Window = window;
+  private bound = false;
 
-  constructor(el: HTMLElement) {
+  constructor(settings: Settings) {
+    this.settings = settings;
+  }
+
+  attach(el: HTMLElement | Window = window) {
+    if (this.bound) return;
+    this.bound = true;
     this.el = el;
-    // на тач-устройствах сразу включаем автонаведение (до первого касания)
-    try {
-      this.touchUsed = window.matchMedia('(pointer: coarse)').matches;
-    } catch {
-      this.touchUsed = false;
-    }
-    window.addEventListener('keydown', (e) => {
-      const k = e.code;
-      if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(k)) e.preventDefault();
-      if (!this.keys.has(k)) this.pressed.add(k);
-      this.keys.add(k);
-      if (k === 'Escape' || k === 'KeyP') this.onPause?.();
-    });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
-    window.addEventListener('blur', () => this.keys.clear());
-
-    el.addEventListener('mousemove', (e) => {
-      const r = el.getBoundingClientRect();
-      this.mouse.x = e.clientX - r.left;
-      this.mouse.y = e.clientY - r.top;
-      this.mouse.inside = true;
-    });
-    el.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      if (e.button === 0) this.mouse.down = true;
-      if (e.button === 2) this.mouse.rdown = true;
-    });
-    window.addEventListener('mouseup', (e) => {
-      if (e.button === 0) this.mouse.down = false;
-      if (e.button === 2) this.mouse.rdown = false;
-    });
-    el.addEventListener('contextmenu', (e) => e.preventDefault());
-    el.addEventListener('touchstart', (e) => this.onTouch(e), { passive: false });
-    el.addEventListener('touchmove', (e) => this.onTouch(e), { passive: false });
-    el.addEventListener('touchend', (e) => this.onTouch(e), { passive: false });
-    el.addEventListener('touchcancel', (e) => this.onTouch(e), { passive: false });
-  }
-
-  private onTouch(e: TouchEvent) {
-    this.touchUsed = true;
-    const r = this.el.getBoundingClientRect();
-    for (const t of Array.from(e.changedTouches)) {
-      const x = t.clientX - r.left;
-      const y = t.clientY - r.top;
-      const target = (t.target as HTMLElement)?.dataset?.touch as string | undefined;
-      if (target === 'peck' || target === 'ability') {
-        if (e.type === 'touchstart') {
-          if (target === 'peck') this.btn.peck = true;
-          else this.btn.ability = true;
-        } else if (target === 'peck') this.btn.peck = false;
-        else this.btn.ability = false;
+    const kd = (e: KeyboardEvent) => {
+      if (this.capture) {
         e.preventDefault();
-        continue;
+        const cb = this.capture;
+        this.capture = null;
+        cb(e.code);
+        return;
       }
-      if (e.type === 'touchstart' && x < r.width * 0.55 && !this.stick.active) {
-        this.stick.active = true;
-        this.stick.id = t.identifier;
-        this.stick.ox = x;
-        this.stick.oy = y;
-        this.stick.dx = 0;
-        this.stick.dy = 0;
-      } else if (this.stick.active && t.identifier === this.stick.id) {
-        if (e.type === 'touchend' || e.type === 'touchcancel') {
-          this.stick.active = false;
-          this.stick.dx = 0;
-          this.stick.dy = 0;
-        } else {
-          const dx = x - this.stick.ox;
-          const dy = y - this.stick.oy;
-          const len = Math.hypot(dx, dy) || 1;
-          const m = Math.min(len, 58) / 58;
-          this.stick.dx = (dx / len) * m;
-          this.stick.dy = (dy / len) * m;
-          // джойстик «тянется» за пальцем
-          if (len > 58) {
-            this.stick.ox = x - (dx / len) * 58;
-            this.stick.oy = y - (dy / len) * 58;
-          }
-        }
+      if (e.repeat) return;
+      // не перехватываем клавиши, когда пользователь печатает в поле
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') && t.getAttribute('type') !== 'range') return;
+      if (e.code === 'Space' || e.code.startsWith('Arrow') || e.code === 'Tab') e.preventDefault();
+      this.down.add(e.code);
+      this.pressed.add(e.code);
+    };
+    const ku = (e: KeyboardEvent) => {
+      this.down.delete(e.code);
+      this.released.add(e.code);
+    };
+    const md = (e: MouseEvent) => {
+      const code = 'Mouse' + e.button;
+      this.down.add(code);
+      this.pressed.add(code);
+      if (this.capture) {
+        const cb = this.capture;
+        this.capture = null;
+        cb(code);
       }
-    }
-    e.preventDefault();
+      if (e.button === 2) e.preventDefault();
+      const r = this.el instanceof Window ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight } : (this.el as HTMLElement).getBoundingClientRect();
+      this.mouseX = (e.clientX - r.left) / Math.max(1, r.width);
+      this.mouseY = (e.clientY - r.top) / Math.max(1, r.height);
+    };
+    const mm = (e: MouseEvent) => {
+      const r = this.el instanceof Window ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight } : (this.el as HTMLElement).getBoundingClientRect();
+      this.mouseX = (e.clientX - r.left) / Math.max(1, r.width);
+      this.mouseY = (e.clientY - r.top) / Math.max(1, r.height);
+      if (this.down.has('Mouse2')) this.mouseDX += e.movementX || 0;
+    };
+    const mu = (e: MouseEvent) => {
+      const code = 'Mouse' + e.button;
+      this.down.delete(code);
+      this.released.add(code);
+    };
+    const wh = (e: WheelEvent) => {
+      this.wheel += Math.sign(e.deltaY);
+      e.preventDefault();
+    };
+    const blur = () => {
+      this.down.clear();
+    };
+    const ctx = (e: Event) => e.preventDefault();
+    window.addEventListener('keydown', kd);
+    window.addEventListener('keyup', ku);
+    window.addEventListener('mousedown', md);
+    window.addEventListener('mousemove', mm);
+    window.addEventListener('mouseup', mu);
+    window.addEventListener('wheel', wh, { passive: false });
+    window.addEventListener('blur', blur);
+    window.addEventListener('contextmenu', ctx);
+    void el;
   }
 
-  private consume(code: string) {
-    if (this.pressed.has(code)) {
-      this.pressed.delete(code);
-      return true;
+  codesFor(a: Action): string[] {
+    switch (a) {
+      case 'attack':
+        return [this.settings.attack];
+      case 'ab1':
+        return [this.settings.ability1];
+      case 'ab2':
+        return [this.settings.ability2];
+      default:
+        return MOVE_MAP[a];
     }
+  }
+  isDown(a: Action) {
+    const c = this.codesFor(a);
+    for (let i = 0; i < c.length; i++) if (this.down.has(c[i])) return true;
     return false;
   }
-
+  justPressed(a: Action) {
+    const c = this.codesFor(a);
+    for (let i = 0; i < c.length; i++) if (this.pressed.has(c[i])) return true;
+    return false;
+  }
+  /** вектор движения (-1..1) в экранных осях: x вправо, y вперёд (W) */
+  moveAxis(): { x: number; y: number } {
+    let x = 0;
+    let y = 0;
+    if (this.isDown('right')) x += 1;
+    if (this.isDown('left')) x -= 1;
+    if (this.isDown('up')) y += 1;
+    if (this.isDown('down')) y -= 1;
+    const l = Math.hypot(x, y);
+    if (l > 1) {
+      x /= l;
+      y /= l;
+    }
+    return { x, y };
+  }
+  /** вызвать в конце кадра */
   endFrame() {
     this.pressed.clear();
+    this.released.clear();
+    this.mouseDX = 0;
+    this.wheel = 0;
   }
-
-  /** Собирает состояние ввода для симуляции. screenToWorld — функция перевода прицела. */
-  read(screenToWorld: (x: number, y: number) => { x: number; y: number }): InputState {
-    const k = this.keys;
-    let mx = 0;
-    let my = 0;
-    if (k.has('KeyW') || k.has('ArrowUp')) my -= 1;
-    if (k.has('KeyS') || k.has('ArrowDown')) my += 1;
-    if (k.has('KeyA') || k.has('ArrowLeft')) mx -= 1;
-    if (k.has('KeyD') || k.has('ArrowRight')) mx += 1;
-    if (this.stick.active) {
-      mx += this.stick.dx;
-      my += this.stick.dy;
-    }
-    const len = Math.hypot(mx, my);
-    if (len > 1) {
-      mx /= len;
-      my /= len;
-    }
-    const w = screenToWorld(this.mouse.x, this.mouse.y);
-    const peckDown = this.mouse.down || this.btn.peck || k.has('KeyJ') || k.has('KeyF');
-    const abilityDown = this.mouse.rdown || this.btn.ability || k.has('Space') || k.has('KeyK');
-    return {
-      mx,
-      my,
-      aimX: w.x,
-      aimY: w.y,
-      peck: peckDown,
-      ability: abilityDown,
-      pause: false,
-      touch: this.touchUsed,
-    };
+  /** очистить состояния (при смене экрана) */
+  flush() {
+    this.down.clear();
+    this.pressed.clear();
+    this.released.clear();
+    this.mouseDX = 0;
+    this.wheel = 0;
   }
 }
 
 // ── звук ──────────────────────────────────────────────────────
-type SfxName =
+export type SfxName =
   | 'peck'
   | 'hit'
+  | 'hurt'
   | 'ko'
-  | 'pickup'
+  | 'boom'
   | 'ability'
+  | 'dash'
   | 'ui'
+  | 'uiBack'
   | 'countdown'
   | 'start'
   | 'win'
   | 'lose'
-  | 'hurt'
-  | 'boom';
+  | 'tower'
+  | 'levelup'
+  | 'shoot'
+  | 'heal'
+  | 'found'
+  | 'tick';
 
 class AudioSys {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
+  private sfxGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
+  private noiseBuf: AudioBuffer | null = null;
   private musicTimer: number | null = null;
   private step = 0;
   private nextTime = 0;
-  sfxOn = true;
-  musicOn = true;
-  private noiseBuf: AudioBuffer | null = null;
+  musicVol = 0.5;
+  sfxVol = 0.8;
 
   init() {
     if (this.ctx) {
@@ -349,34 +340,40 @@ class AudioSys {
       const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AC();
       this.master = this.ctx.createGain();
-      this.master.gain.value = 0.5;
+      this.master.gain.value = 1;
       this.master.connect(this.ctx.destination);
+      this.sfxGain = this.ctx.createGain();
+      this.sfxGain.gain.value = this.sfxVol;
+      this.sfxGain.connect(this.master);
       this.musicGain = this.ctx.createGain();
-      this.musicGain.gain.value = 0.0;
+      this.musicGain.gain.value = 0;
       this.musicGain.connect(this.master);
       const len = this.ctx.sampleRate * 0.5;
       this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
       const d = this.noiseBuf.getChannelData(0);
       for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
-      if (this.musicOn) this.startMusic();
+      if (this.musicVol > 0) this.startMusic();
     } catch {
       this.ctx = null;
     }
   }
-
-  setSfx(on: boolean) {
-    this.sfxOn = on;
+  setMusicVolume(v: number) {
+    this.musicVol = v;
+    if (!this.ctx || !this.musicGain) return;
+    if (v <= 0) this.stopMusic();
+    else {
+      this.musicGain.gain.setTargetAtTime(0.16 * v, this.ctx.currentTime, 0.2);
+      this.startMusic();
+    }
   }
-  setMusic(on: boolean) {
-    this.musicOn = on;
-    if (!this.ctx) return;
-    if (on) this.startMusic();
-    else this.stopMusic();
+  setSfxVolume(v: number) {
+    this.sfxVol = v;
+    if (this.sfxGain && this.ctx) this.sfxGain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.05);
   }
 
   private startMusic() {
     if (!this.ctx || !this.musicGain || this.musicTimer !== null) return;
-    this.musicGain.gain.setTargetAtTime(0.16, this.ctx.currentTime, 0.5);
+    this.musicGain.gain.setTargetAtTime(0.16 * this.musicVol, this.ctx.currentTime, 0.5);
     this.step = 0;
     this.nextTime = this.ctx.currentTime + 0.08;
     this.musicTimer = setInterval(() => this.schedule(), 40);
@@ -389,43 +386,33 @@ class AudioSys {
       this.musicTimer = null;
     }
   }
-
   private schedule() {
     if (!this.ctx) return;
-    const bpm = 116;
-    const spb = 60 / bpm / 4; // 16-е доли
+    const bpm = 112;
+    const spb = 60 / bpm / 4;
     while (this.nextTime < this.ctx.currentTime + 0.18) {
       this.playStep(this.step, this.nextTime);
       this.step = (this.step + 1) % 64;
       this.nextTime += spb;
     }
   }
-
   private playStep(s: number, t: number) {
     if (!this.ctx || !this.musicGain) return;
     const bar = Math.floor(s / 16);
-    // аккорды: Am – F – C – G (весёлая, но с драйвом)
-    const roots = [57, 53, 48, 55]; // MIDI
+    // Am – F – C – G
+    const roots = [57, 53, 48, 55];
     const root = roots[bar % 4];
     const mtof = (m: number) => 440 * Math.pow(2, (m - 69) / 12);
-
-    // бочка
     if (s % 16 === 0 || s % 16 === 10) this.kick(t);
-    // малый барабан
     if (s % 16 === 4 || s % 16 === 12) this.snare(t);
-    // хэты
     if (s % 2 === 0) this.hat(t, s % 4 === 2 ? 0.05 : 0.028);
-    // бас
     const bassPat = [0, -1, 0, 7, -1, 0, -1, 5, 0, -1, 0, 7, -1, 12, -1, 10];
     const b = bassPat[s % 16];
     if (b >= 0) this.tone(mtof(root - 12 + b), t, 0.16, 'triangle', 0.2);
-    // арпеджио
     const arp = [0, 3, 7, 12, 7, 3, 10, 7];
     if (s % 2 === 1) this.tone(mtof(root + 12 + arp[(s >> 1) % 8]), t, 0.11, 'square', 0.045);
-    // мелодия на длинных нотах
     if (s % 16 === 0) this.tone(mtof(root + 12 + [0, 2, 4, 7][bar % 4]), t, 0.5, 'sine', 0.06);
   }
-
   private kick(t: number) {
     if (!this.ctx || !this.musicGain) return;
     const o = this.ctx.createOscillator();
@@ -479,9 +466,8 @@ class AudioSys {
     o.start(t);
     o.stop(t + dur + 0.02);
   }
-
   private blip(freq: number, dur: number, type: OscillatorType, vol: number, slide = 0) {
-    if (!this.ctx || !this.master) return;
+    if (!this.ctx || !this.sfxGain) return;
     const t = this.ctx.currentTime;
     const o = this.ctx.createOscillator();
     const g = this.ctx.createGain();
@@ -490,12 +476,12 @@ class AudioSys {
     if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
     g.gain.setValueAtTime(vol, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    o.connect(g).connect(this.master);
+    o.connect(g).connect(this.sfxGain);
     o.start(t);
     o.stop(t + dur + 0.02);
   }
   private noise(dur: number, freq: number, vol: number, type: BiquadFilterType = 'bandpass') {
-    if (!this.ctx || !this.master || !this.noiseBuf) return;
+    if (!this.ctx || !this.sfxGain || !this.noiseBuf) return;
     const t = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuf;
@@ -506,17 +492,21 @@ class AudioSys {
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(vol, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    src.connect(f).connect(g).connect(this.master);
+    src.connect(f).connect(g).connect(this.sfxGain);
     src.start(t);
     src.stop(t + dur + 0.02);
   }
 
   play(name: SfxName) {
-    if (!this.ctx || !this.sfxOn) return;
+    if (!this.ctx || this.sfxVol <= 0) return;
     switch (name) {
       case 'peck':
         this.noise(0.07, 2400, 0.16, 'highpass');
         this.blip(880, 0.05, 'square', 0.05, -400);
+        break;
+      case 'shoot':
+        this.noise(0.12, 3200, 0.1, 'highpass');
+        this.blip(620, 0.09, 'triangle', 0.07, -260);
         break;
       case 'hit':
         this.noise(0.1, 900, 0.3);
@@ -533,16 +523,26 @@ class AudioSys {
         this.noise(0.5, 700, 0.5, 'lowpass');
         this.blip(120, 0.45, 'sine', 0.4, -70);
         break;
-      case 'pickup':
-        this.blip(660, 0.09, 'square', 0.09);
-        setTimeout(() => this.blip(990, 0.1, 'square', 0.09), 70);
-        break;
       case 'ability':
         this.noise(0.32, 3000, 0.2);
         this.blip(300, 0.3, 'sawtooth', 0.1, 700);
         break;
+      case 'dash':
+        this.noise(0.25, 1800, 0.22, 'bandpass');
+        this.blip(260, 0.22, 'sine', 0.12, 500);
+        break;
+      case 'heal':
+        this.blip(660, 0.18, 'sine', 0.1, 300);
+        setTimeout(() => this.blip(990, 0.22, 'sine', 0.08, 200), 90);
+        break;
       case 'ui':
         this.blip(520, 0.06, 'square', 0.06);
+        break;
+      case 'uiBack':
+        this.blip(380, 0.08, 'square', 0.06, -120);
+        break;
+      case 'tick':
+        this.blip(880, 0.05, 'square', 0.05);
         break;
       case 'countdown':
         this.blip(700, 0.12, 'square', 0.12);
@@ -550,6 +550,16 @@ class AudioSys {
       case 'start':
         this.blip(520, 0.12, 'square', 0.13);
         setTimeout(() => this.blip(780, 0.2, 'square', 0.13), 110);
+        break;
+      case 'found':
+        [660, 880, 660, 880].forEach((f, i) => setTimeout(() => this.blip(f, 0.14, 'square', 0.1), i * 130));
+        break;
+      case 'tower':
+        this.noise(0.9, 500, 0.55, 'lowpass');
+        this.blip(90, 0.8, 'sawtooth', 0.3, -40);
+        break;
+      case 'levelup':
+        [523, 659, 784].forEach((f, i) => setTimeout(() => this.blip(f, 0.16, 'triangle', 0.12), i * 80));
         break;
       case 'win':
         [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => this.blip(f, 0.28, 'triangle', 0.16), i * 110));
@@ -562,18 +572,3 @@ class AudioSys {
 }
 
 export const audio = new AudioSys();
-
-// ── прочее ────────────────────────────────────────────────────
-export const fmtTime = (s: number) => {
-  const m = Math.floor(s / 60);
-  const sec = Math.floor(s % 60);
-  return `${m}:${sec.toString().padStart(2, '0')}`;
-};
-
-export const plural = (n: number, one: string, few: string, many: string) => {
-  const n10 = n % 10;
-  const n100 = n % 100;
-  if (n10 === 1 && n100 !== 11) return one;
-  if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return few;
-  return many;
-};

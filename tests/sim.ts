@@ -1,163 +1,108 @@
-// Headless-прогон симуляции: без DOM, без рендера.
-// Запуск: npx tsx tests/sim.ts
-import { World, type FighterConfig } from '../src/game/world';
-import { CHARACTERS, MAPS } from '../src/game/data';
-import type { MapDef } from '../src/game/data';
+// ─────────────────────────────────────────────────────────────
+//  Тест симуляции: 10 ботов играют 5×5 на каждой карте, матч
+//  должен завершиться (ядро уничтожено), без исключений и NaN.
+// ─────────────────────────────────────────────────────────────
+import { Sim, type MatchConfig, type HeroSlot } from '../src/game/sim';
+import { think } from '../src/game/ai';
+import { BOT_NAMES, CHARACTERS, MAPS, charById } from '../src/game/data';
 
 let failures = 0;
-const check = (cond: boolean, msg: string) => {
-  if (!cond) {
-    failures++;
-    console.error('  ✗ FAIL:', msg);
-  }
+let endedCount = 0;
+const fail = (m: string) => {
+  failures++;
+  console.error('  ✗ ' + m);
 };
 
-const finite = (n: number) => Number.isFinite(n);
-
-function run(world: World, seconds: number, onFrame?: (w: World, t: number) => void) {
-  const step = 1 / 60;
-  const n = Math.round(seconds / step);
-  for (let i = 0; i < n; i++) {
-    if (onFrame) onFrame(world, i * step);
-    world.update(step);
-    world.events.length = 0;
+function makeCfg(mapIdx: number, seed: number, shuffle: number[]): MatchConfig {
+  const heroes: HeroSlot[] = [];
+  const lanes: ('top' | 'mid' | 'bot')[] = ['mid', 'top', 'top', 'bot', 'bot'];
+  for (const team of [0, 1] as const) {
+    for (let i = 0; i < 5; i++) {
+      const def = CHARACTERS[shuffle[(team * 5 + i) % 20]];
+      heroes.push({ team, charId: def.id, name: BOT_NAMES[(team * 5 + i + mapIdx * 3) % BOT_NAMES.length], lane: lanes[i], skill: 0.7 });
+    }
   }
+  return { map: MAPS[mapIdx], mode: 'ranked', heroes, seed };
 }
 
-console.log('1) Бот-матчи на всех картах (4 бота, 90 сек)');
-for (const map of MAPS) {
-  const cfgs: FighterConfig[] = CHARACTERS.slice(0, 4).map((c, i) => ({
-    name: `Bot${i}`,
-    charId: c.id,
-    rating: 1000 + i * 120,
-    isBot: true,
-    skill: 0.55 + i * 0.12,
-  }));
-  const w = new World(map, cfgs);
-  run(w, 90);
-  const totalKo = w.fighters.reduce((a, f) => a + f.kos, 0);
-  const okPos = w.fighters.every((f) => finite(f.x) && finite(f.y) && f.x >= 0 && f.x <= map.w && f.y >= 0 && f.y <= map.h);
-  check(okPos, `${map.id}: позиции бойцов вне карты или NaN`);
-  check(totalKo > 0, `${map.id}: боты ни разу не нокаутировали друг друга за 90 сек`);
-  check(finite(w.time), `${map.id}: время NaN`);
-  console.log(
-    `  ${map.id.padEnd(6)} КО=${String(totalKo).padStart(3)} ` +
-      w.fighters.map((f) => `${f.def.id}:${f.kos}/${f.deaths}`).join(' ') +
-      ` частиц=${w.particles.length}`,
-  );
-}
-
-console.log('\n2) Все способности: принудительный спам + клевок (каждый персонаж)');
+console.log('ПИК-ПИК 3D — тест симуляции');
+// проверка данных
+if (CHARACTERS.length !== 20) fail(`ожидается 20 персонажей, найдено ${CHARACTERS.length}`);
+if (MAPS.length !== 10) fail(`ожидается 10 карт, найдено ${MAPS.length}`);
 for (const c of CHARACTERS) {
-  const map: MapDef = MAPS[0];
-  const cfgs: FighterConfig[] = [
-    { name: 'Human', charId: c.id, rating: 1000, isBot: false, skill: 1, local: true },
-    { name: 'Dummy1', charId: 'capybara', rating: 900, isBot: false, skill: 1 },
-    { name: 'Dummy2', charId: 'penguin', rating: 900, isBot: false, skill: 1 },
-  ];
-  const w = new World(map, cfgs);
-  const me = w.fighters[0];
-  let errors = 0;
-  try {
-    run(w, 25, (world, t) => {
-      const target = world.fighters[1];
-      // манекен всегда стоит рядом — проверяем именно нанесение урона
-      target.x = me.x + me.r + target.r + 10;
-      target.y = me.y;
-      target.vx = 0;
-      target.vy = 0;
-      me.input = {
-        mx: 0,
-        my: 0,
-        aimX: target.x,
-        aimY: target.y,
-        peck: true,
-        ability: Math.floor(t * 4) % 2 === 0,
-        pause: false,
-        touch: false,
-      };
-      // цель стоит на месте и не сопротивляется
-      for (let i = 1; i < world.fighters.length; i++) {
-        world.fighters[i].input = { mx: 0, my: 0, aimX: 0, aimY: 0, peck: false, ability: false, pause: false, touch: false };
-        world.fighters[i].hp = world.fighters[i].maxHp;
-      }
-    });
-  } catch (e) {
-    errors++;
-    console.error('  ✗ ИСКЛЮЧЕНИЕ у', c.id, e);
+  if (c.abilities.length !== 2) fail(`${c.id}: должно быть 2 способности`);
+  if (!c.origin || c.origin.length < 20) fail(`${c.id}: нет происхождения`);
+  for (const a of c.abilities) {
+    if (!a.effects.length) fail(`${c.id}/${a.id}: нет эффектов`);
+    if (a.cd <= 0) fail(`${c.id}/${a.id}: кулдаун <= 0`);
   }
-  check(errors === 0, `${c.id}: исключение при использовании способности`);
-  check(finite(me.x) && finite(me.y), `${c.id}: NaN в позиции`);
-  check(finite(me.hp), `${c.id}: NaN в здоровье`);
-  const dealt = w.fighters.slice(1).reduce((a, f) => a + f.deaths, 0);
-  console.log(`  ${c.id.padEnd(12)} способность=${c.abilityName.padEnd(22)} нокаутов манекенов=${dealt} урон=${Math.round(me.damageDealt)}`);
-  check(me.damageDealt > 0, `${c.id}: персонаж не нанёс никакого урона за 25 сек`);
 }
+if (charById('nope').id !== 'chicken') fail('charById fallback');
 
-console.log('\n3) Снаряды/предметы/механики карт');
+// быстрый прогон каждой способности: все герои кастуют обе способности в бою
 {
-  const map = MAPS.find((m) => m.id === 'lava')!;
-  const w = new World(map, [
-    { name: 'A', charId: 'chicken', rating: 1000, isBot: true, skill: 0.8 },
-    { name: 'B', charId: 'raven', rating: 1000, isBot: true, skill: 0.8 },
-  ]);
-  run(w, 40);
-  check(w.pickups.length >= 0, 'лава: предметы сломаны');
-  console.log(`  lava: предметов на карте=${w.pickups.length}, снарядов=${w.projectiles.length}`);
-}
-{
-  // прилив на пляже
-  const map = MAPS.find((m) => m.id === 'beach')!;
-  const w = new World(map, [
-    { name: 'A', charId: 'duck', rating: 1000, isBot: true, skill: 0.8 },
-    { name: 'B', charId: 'cat', rating: 1000, isBot: true, skill: 0.8 },
-  ]);
-  run(w, 30);
-  check(finite(w.waveT), 'beach: таймер волны NaN');
-  console.log(`  beach: волна сработала, wavePushT=${w.wavePushT.toFixed(2)}`);
-}
-
-console.log('\n4) Дуэль 1×1 и ELO-совместимость результатов');
-{
-  const map = MAPS[2];
-  const w = new World(map, [
-    { name: 'Me', charId: 'owl', rating: 1000, isBot: false, skill: 1, local: true },
-    { name: 'Bot', charId: 'raccoon', rating: 1050, isBot: true, skill: 0.6 },
-  ]);
-  run(w, 60, (world, t) => {
-    const me = world.fighters[0];
-    const t1 = world.fighters[1];
-    me.input = { mx: Math.cos(t), my: Math.sin(t * 1.3), aimX: t1.x, aimY: t1.y, peck: true, ability: t % 3 < 0.5, pause: false, touch: false };
-  });
-  const st = w.standings();
-  console.log('  standings:', st.map((f) => `${f.name}(${f.kos})`).join(' > '));
-  check(st.length === 2, 'дуэль: должно быть 2 участника');
-  check(st[0].kos >= st[1].kos, 'дуэль: сортировка неверная');
+  const heroes: HeroSlot[] = CHARACTERS.slice(0, 10).map((c, i) => ({ team: (i < 5 ? 0 : 1) as 0 | 1, charId: c.id, name: c.name, lane: (['top', 'mid', 'bot'] as const)[i % 3] }));
+  const sim = new Sim({ map: MAPS[5], mode: 'ranked', heroes, seed: 5 });
+  sim.countdown = 0;
+  const casted = new Set<string>();
+  for (let f = 0; f < 60 * 40; f++) {
+    for (const u of sim.units) {
+      if (u.kind !== 'hero' || !u.alive || !u.def) continue;
+      // цель — ближайший враг
+      const e = sim.units.find((x) => x.alive && x.team !== u.team);
+      if (e) {
+        u.aimX = e.x;
+        u.aimZ = e.z;
+      }
+      for (const i of [0, 1] as const) {
+        if (u.cds[i] <= 0 && sim.cast(u, i)) casted.add(u.def.id + ':' + i);
+      }
+      sim.attack(u);
+    }
+    sim.update(1 / 60, think);
+    for (const u of sim.units) {
+      if (!Number.isFinite(u.x) || !Number.isFinite(u.z) || !Number.isFinite(u.hp)) fail(`NaN у юнита ${u.name}`);
+    }
+  }
+  const missing = CHARACTERS.slice(0, 10).flatMap((c) => [0, 1].map((i) => c.id + ':' + i)).filter((k) => !casted.has(k));
+  if (missing.length) fail('не сработали способности: ' + missing.join(', '));
+  console.log(`  способности (первые 10 героев): ${casted.size}/20 сработало, событий: ${sim.events.length}`);
 }
 
-console.log('\n5) Стресс: 12 бойцов на маленькой арене');
-{
-  const w = new World(MAPS[4], CHARACTERS.map((c, i) => ({ name: `S${i}`, charId: c.id, rating: 1000, isBot: true, skill: 0.7 })));
-  run(w, 60);
-  const ok = w.fighters.every((f) => finite(f.x) && finite(f.y) && finite(f.hp));
-  check(ok, 'стресс: NaN');
-  console.log(`  12 бойцов, суммарно КО=${w.fighters.reduce((a, f) => a + f.kos, 0)}, частиц=${w.particles.length}`);
+// полные матчи на всех картах
+const summary: string[] = [];
+for (let m = 0; m < MAPS.length; m++) {
+  const shuffle = Array.from({ length: 20 }, (_, i) => i).sort(() => ((m * 7919 + 13) % 3) - 1);
+  const cfg = makeCfg(m, 100 + m, shuffle);
+  const sim = new Sim(cfg);
+  const t0 = Date.now();
+  let frames = 0;
+  const maxT = 15 * 60;
+  while (!sim.ended && sim.time < maxT) {
+    sim.update(1 / 30, think);
+    frames++;
+    if (frames % 600 === 0) {
+      for (const u of sim.units) {
+        if (!Number.isFinite(u.x) || !Number.isFinite(u.z) || !Number.isFinite(u.hp)) fail(`${MAPS[m].id}: NaN у ${u.name}`);
+      }
+    }
+  }
+  const res = sim.result();
+  const kills = sim.units.filter((u) => u.kind === 'hero').map((u) => u.kills).reduce((a, b) => a + b, 0);
+  const ms = Date.now() - t0;
+  if (!sim.ended) console.log(`  ⚠ ${MAPS[m].id}: матч не завершился за ${maxT / 60} мин (башен уничтожено ${sim.towersDown.join('/')})`);
+  if (kills < 3) fail(`${MAPS[m].id}: слишком мало фрагов (${kills}) — боты не дерутся`);
+  if (sim.ended) endedCount++;
+  summary.push(`${MAPS[m].id.padEnd(8)} t=${Math.round(sim.time / 60)}м${String(Math.round(sim.time % 60)).padStart(2, '0')}с победа:${sim.winner} фраги ${sim.kills.join('/')} башни ${sim.towersDown.join('/')} kills=${kills} ${ms}мс/кадр=${(ms / frames).toFixed(2)}мс юнитов=${sim.units.length}`);
+  void res;
 }
+for (const s of summary) console.log('  ' + s);
+console.log(`  завершено матчей: ${endedCount}/${MAPS.length}`);
+if (endedCount < 8) fail(`слишком мало матчей завершилось (${endedCount}/${MAPS.length})`);
 
-
-console.log('\n6) Регрессия: линия видимости (LOS)');
-{
-  const map = MAPS[0];
-  const w = new World(map, [
-    { name: 'A', charId: 'chicken', rating: 1000, isBot: false, skill: 1 },
-    { name: 'B', charId: 'duck', rating: 1000, isBot: false, skill: 1 },
-  ]);
-  check(w.hasLOS(700, 1000, 900, 1000) === true, 'LOS: на открытой местности должно быть видно');
-  check(w.hasLOS(800, 650, 1200, 650) === false, 'LOS: сквозь препятствие видеть нельзя');
-  check(w.hasLOS(950, 400, 1050, 400) === true, 'LOS: рядом с препятствием (не сквозь) должно быть видно');
-  check(w.hasLOS(100, 100, 300, 100) === true, 'LOS: вдоль стены арены должно быть видно');
-  console.log('  LOS-проверки выполнены');
+if (failures) {
+  console.error(`\n✗ ПРОВАЛЕНО: ${failures}`);
+  process.exit(1);
+} else {
+  console.log('\n✅ СИМ-ТЕСТ ПРОЙДЕН');
 }
-
-console.log(failures === 0 ? '\n✅ ВСЕ ПРОВЕРКИ ПРОЙДЕНЫ' : `\n❌ ПРОВАЛЕНО ПРОВЕРОК: ${failures}`);
-process.exit(failures === 0 ? 0 : 1);

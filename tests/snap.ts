@@ -1,110 +1,245 @@
-// Визуальный снимок игры: рендерит реальные кадры в PNG через @napi-rs/canvas.
-// Запуск: npx esbuild tests/snap.ts --bundle --format=esm --platform=node --external:@napi-rs/canvas --outfile=.cache/snap.mjs && node .cache/snap.mjs
-import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
+// ─────────────────────────────────────────────────────────────
+//  Тест 3D-снапшот: рендер сцены с персонажами через SVGRenderer
+//  → растеризация в PNG через @napi-rs/canvas. Без WebGL/DOM-браузера.
+// ─────────────────────────────────────────────────────────────
+import { JSDOM } from 'jsdom';
+
+// 1. Настраиваем DOM (SVGRenderer использует document.createElementNS)
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost' });
+const { window } = dom;
+(globalThis as unknown as Record<string, unknown>).window = window;
+(globalThis as unknown as Record<string, unknown>).document = window.document;
+(globalThis as unknown as Record<string, unknown>).self = window;
+Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true, writable: true });
+(globalThis as unknown as Record<string, unknown>).XMLSerializer = window.XMLSerializer;
+
+// 2. Импортируем three и рендерер
+import * as THREE from 'three';
+import { SVGRenderer } from 'three/examples/jsm/renderers/SVGRenderer.js';
+import { buildCharacter } from '../src/game/models';
+import { buildObstacle, buildTower, buildCore } from '../src/game/models';
+import { CHARACTERS, MAPS } from '../src/game/data';
+import { buildLayout } from '../src/game/layout';
+import { loadImage, createCanvas } from '@napi-rs/canvas';
 import { writeFileSync, mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 
-const g = globalThis as unknown as Record<string, unknown>;
-g.window = { innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1 };
-g.document = { createElement: () => createCanvas(4, 4) };
-for (const [path, name] of [
-  ['/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 'Rubik'],
-  ['/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 'Russo One'],
-]) {
+const OUT = resolve('.cache');
+mkdirSync(OUT, { recursive: true });
+
+let failures = 0;
+const fail = (m: string) => { failures++; console.error('  ✗ ' + m); };
+
+// ── Сцена-витрина: все 20 персонажей в ряд ───────────────────
+function renderShowcase(): string {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#1a2238');
+
+  const camera = new THREE.PerspectiveCamera(45, 2, 0.1, 200);
+  camera.position.set(0, 12, 28);
+  camera.lookAt(0, 1, 0);
+
+  // свет
+  scene.add(new THREE.AmbientLight('#ffffff', 1.0));
+  const sun = new THREE.DirectionalLight('#fff2d0', 1.5);
+  sun.position.set(10, 20, 10);
+  scene.add(sun);
+  const hemi = new THREE.HemisphereLight('#7fbde6', '#3a2a1a', 0.6);
+  scene.add(hemi);
+
+  // земля
+  const ground = new THREE.Mesh(
+    new THREE.CircleGeometry(40, 32),
+    new THREE.MeshStandardMaterial({ color: '#4a7a3a', roughness: 0.95 }),
+  );
+  ground.rotation.x = -Math.PI / 2;
+  scene.add(ground);
+
+  // 20 персонажей в два ряда
+  for (let i = 0; i < CHARACTERS.length; i++) {
+    const def = CHARACTERS[i];
+    const m = buildCharacter(def);
+    const col = i % 10;
+    const row = Math.floor(i / 10);
+    m.root.position.set((col - 4.5) * 4, 0, (row - 0.5) * -6);
+    m.root.rotation.y = Math.PI / 2;
+    scene.add(m.root);
+  }
+
+  // пара препятствий
+  const obs = buildObstacle('tree', '#3a6a35', '#4a7a40');
+  obs.position.set(-22, 0, -6);
+  scene.add(obs);
+  const rock = buildObstacle('rock', '#888888', '#aaaaaa');
+  rock.position.set(22, 0, -6);
+  scene.add(rock);
+
+  // башня и ядро
+  const tw = buildTower(0);
+  tw.position.set(-24, 0, 4);
+  scene.add(tw);
+  const core = buildCore(1);
+  core.position.set(24, 0, 4);
+  scene.add(core);
+
+  const svgRenderer = new SVGRenderer();
+  svgRenderer.setSize(800, 400);
+  svgRenderer.clear();
+  svgRenderer.render(scene, camera);
+
+  const svg = svgRenderer.domElement.outerHTML;
+  return svg;
+}
+
+// ── Сцена карты: расстановка по layout ───────────────────────
+function renderMap(idx: number): string {
+  const map = MAPS[idx];
+  const layout = buildLayout(map);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(map.biome.sky);
+
+  const camera = new THREE.PerspectiveCamera(50, 1.5, 0.1, 300);
+  camera.position.set(layout.S * 0.6, layout.S * 0.8, layout.S * 0.6);
+  camera.lookAt(0, 0, 0);
+
+  scene.add(new THREE.AmbientLight('#ffffff', map.biome.ambient));
+  const sun = new THREE.DirectionalLight(map.biome.sun, map.biome.sunIntensity);
+  sun.position.set(layout.S * 0.5, layout.S, layout.S * 0.3);
+  scene.add(sun);
+  scene.add(new THREE.HemisphereLight(map.biome.sky, map.biome.ground2, 0.4));
+
+  // земля
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(layout.S * 2.4, layout.S * 2.4),
+    new THREE.MeshStandardMaterial({ color: map.biome.ground, roughness: 0.95 }),
+  );
+  ground.rotation.x = -Math.PI / 2;
+  scene.add(ground);
+
+  // дорожки
+  for (const lane of layout.lanes) {
+    const pts = lane.pts.map((p) => new THREE.Vector3(p.x, 0.03, p.z));
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const tube = new THREE.Mesh(
+      new THREE.TubeGeometry(curve, 40, 1.8, 5, false),
+      new THREE.MeshStandardMaterial({ color: map.biome.path }),
+    );
+    scene.add(tube);
+  }
+
+  // препятствия
+  const n = Math.min(20, layout.obstacles.length);
+  for (let i = 0; i < n; i++) {
+    const o = layout.obstacles[i];
+    const mesh = buildObstacle(o.kind, map.biome.obstacleColor, map.biome.obstacleColor2);
+    mesh.position.set(o.x, 0, o.z);
+    scene.add(mesh);
+  }
+
+  // башни и ядра
+  for (const s of layout.structures) {
+    const m = s.kind === 'core' ? buildCore(s.team as 0 | 1) : buildTower(s.team as 0 | 1);
+    m.position.set(s.x, 0, s.z);
+    scene.add(m);
+  }
+
+  // зоны
+  for (const z of layout.zones) {
+    const disc = new THREE.Mesh(
+      new THREE.CircleGeometry(z.r, 16),
+      new THREE.MeshBasicMaterial({ color: map.biome.zoneColor, transparent: true, opacity: 0.5 }),
+    );
+    disc.rotation.x = -Math.PI / 2;
+    disc.position.set(z.x, 0.05, z.z);
+    scene.add(disc);
+  }
+
+  // пара персонажей для масштаба
+  const hero0 = buildCharacter(CHARACTERS[0]);
+  hero0.root.position.set(layout.fountains[0].x, 0, layout.fountains[0].z);
+  scene.add(hero0.root);
+  const hero1 = buildCharacter(CHARACTERS[1]);
+  hero1.root.position.set(layout.fountains[1].x, 0, layout.fountains[1].z);
+  scene.add(hero1.root);
+
+  const svgRenderer = new SVGRenderer();
+  svgRenderer.setSize(600, 400);
+  svgRenderer.clear();
+  svgRenderer.render(scene, camera);
+
+  return svgRenderer.domElement.outerHTML;
+}
+
+// ── Конвертация SVG → PNG ────────────────────────────────────
+async function svgToPng(svg: string, w: number, h: number, outPath: string): Promise<void> {
+  const canvas = createCanvas(w, h);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#1a2238';
+  ctx.fillRect(0, 0, w, h);
+  // @napi-rs/canvas loadImage умеет читать SVG
+  const img = await loadImage(Buffer.from(svg, 'utf-8'));
+  ctx.drawImage(img, 0, 0, w, h);
+  writeFileSync(outPath, canvas.toBuffer('image/png'));
+}
+
+async function main() {
+  console.log('ПИК-ПИК 3D — тест 3D-снапшот');
+
+  // проверяем, что все модели строятся без исключений
+  for (const c of CHARACTERS) {
+    try {
+      const m = buildCharacter(c);
+      if (!m.root.children.length) fail(`${c.id}: пустая модель`);
+    } catch (e) {
+      fail(`${c.id}: ошибка построения модели: ${(e as Error).message}`);
+    }
+  }
+
+  // проверяем препятствия
+  const kinds = ['tree', 'pine', 'palm', 'rock', 'crate', 'hay', 'crystal', 'cactus', 'pillar', 'mushroom', 'coral', 'neon', 'bone'] as const;
+  for (const k of kinds) {
+    try {
+      const m = buildObstacle(k, '#aaaaaa', '#bbbbbb');
+      if (!m.children.length) fail(`препятствие ${k}: пустое`);
+    } catch (e) {
+      fail(`препятствие ${k}: ${(e as Error).message}`);
+    }
+  }
+
+  // башни/ядра
   try {
-    GlobalFonts.registerFromPath(path, name);
-  } catch {
-    /* нет шрифта — будет системный фолбэк */
+    const t = buildTower(0);
+    const c = buildCore(1);
+    if (!t.children.length || !c.children.length) fail('башня/ядро: пустое');
+  } catch (e) {
+    fail(`башня/ядро: ${(e as Error).message}`);
+  }
+
+  // рендер витрины
+  console.log('  рендерю витрину персонажей…');
+  const showcaseSvg = renderShowcase();
+  if (!showcaseSvg || showcaseSvg.length < 100) fail('витрина: пустой SVG');
+  await svgToPng(showcaseSvg, 800, 400, resolve(OUT, 'showcase.png'));
+  console.log(`  ✓ showcase.png (${(showcaseSvg.length / 1024).toFixed(0)}КБ SVG)`);
+
+  // рендер нескольких карт
+  for (const idx of [0, 4, 6]) {
+    console.log(`  рендерю карту ${MAPS[idx].id}…`);
+    const mapSvg = renderMap(idx);
+    if (!mapSvg || mapSvg.length < 100) fail(`${MAPS[idx].id}: пустой SVG`);
+    await svgToPng(mapSvg, 600, 400, resolve(OUT, `map-${MAPS[idx].id}.png`));
+    console.log(`  ✓ map-${MAPS[idx].id}.png`);
+  }
+
+  if (failures) {
+    console.error(`\n✗ ПРОВАЛЕНО: ${failures}`);
+    process.exit(1);
+  } else {
+    console.log('\n✅ 3D-СНАПШОТ ПРОЙДЕН');
   }
 }
 
-const { World } = await import('../src/game/world');
-const { Renderer, drawCreature, drawMapPreview } = await import('../src/game/render');
-const { MAPS, CHARACTERS } = await import('../src/game/data');
-const { TAU } = await import('../src/game/core');
-
-mkdirSync('.cache', { recursive: true });
-
-function gameplayShot(mapId: string, out: string, seconds = 11) {
-  const map = MAPS.find((m) => m.id === mapId)!;
-  const w = new World(map, [
-    { name: 'Вы', charId: 'chicken', rating: 1000, isBot: false, skill: 1, local: true },
-    { name: 'Ворон', charId: 'raven', rating: 1000, isBot: true, skill: 0.8 },
-    { name: 'Пингвин', charId: 'penguin', rating: 1000, isBot: true, skill: 0.8 },
-    { name: 'Енот', charId: 'raccoon', rating: 1000, isBot: true, skill: 0.8 },
-  ]);
-  // немного «поиграем» — пусть боты разбегутся и подерутся
-  for (let i = 0; i < 60 * seconds; i++) {
-    const t = i / 60;
-    const me = w.fighters[0];
-    const tgt = w.fighters[1];
-    me.input = { mx: Math.cos(t * 0.6), my: Math.sin(t * 0.8), aimX: tgt.x, aimY: tgt.y, peck: true, ability: i % 240 === 0, pause: false, touch: false };
-    w.update(1 / 60);
-    w.events.length = 0;
-  }
-  const cv = createCanvas(1280, 720);
-  const r = new Renderer(cv as unknown as HTMLCanvasElement);
-  r.w = 1280;
-  r.h = 720;
-  r.updateCamera(w, 0.016, w.local!.x + 60, w.local!.y - 40);
-  r.draw(w, 0.016, { x: 900, y: 320 });
-  writeFileSync(out, cv.toBuffer('image/png'));
-  console.log('кадр сохранён:', out);
-}
-
-function charLineup(out: string) {
-  const cols = 6;
-  const cell = 190;
-  const rows = Math.ceil(CHARACTERS.length / cols);
-  const cv = createCanvas(cols * cell, rows * cell);
-  const c = cv.getContext('2d');
-  const grad = c.createLinearGradient(0, 0, 0, cv.height);
-  grad.addColorStop(0, '#141d38');
-  grad.addColorStop(1, '#0a0f21');
-  c.fillStyle = grad;
-  c.fillRect(0, 0, cv.width, cv.height);
-  CHARACTERS.forEach((def, i) => {
-    const x = (i % cols) * cell + cell / 2;
-    const y = Math.floor(i / cols) * cell + cell / 2 - 12;
-    c.fillStyle = 'rgba(255,255,255,0.05)';
-    c.beginPath();
-    c.arc(x, y + 12, 66, 0, TAU);
-    c.fill();
-    drawCreature(c, def, { x, y, facing: -0.25, wing: i * 1.3, scale: 1.5, attack: i % 3 === 0 ? 0.7 : 0 });
-    c.fillStyle = '#fff';
-    c.font = '700 16px Rubik, sans-serif';
-    c.textAlign = 'center';
-    c.fillText(def.name, x, y + 78);
-    c.fillStyle = '#ffc53d';
-    c.font = '400 12px Rubik, sans-serif';
-    c.fillText(def.abilityName, x, y + 96);
-  });
-  writeFileSync(out, cv.toBuffer('image/png'));
-  console.log('ростер сохранён:', out);
-}
-
-function mapShots(out: string) {
-  const w = 400;
-  const h = Math.round((w * 1300) / 2000);
-  const cv = createCanvas(w * MAPS.length, h + 34);
-  const c = cv.getContext('2d');
-  c.fillStyle = '#0a0f21';
-  c.fillRect(0, 0, cv.width, cv.height);
-  MAPS.forEach((m, i) => {
-    const tmp = createCanvas(4, 4);
-    drawMapPreview(tmp as unknown as HTMLCanvasElement, m, w, h);
-    c.drawImage(tmp, i * w, 0, w, h);
-    c.fillStyle = '#fff';
-    c.font = '700 18px Rubik, sans-serif';
-    c.textAlign = 'center';
-    c.fillText(`${m.name} · ${m.mechanicName}`, i * w + w / 2, h + 24);
-  });
-  writeFileSync(out, cv.toBuffer('image/png'));
-  console.log('карты сохранены:', out);
-}
-
-gameplayShot('farm', '.cache/snap-farm.png');
-gameplayShot('lava', '.cache/snap-lava.png');
-gameplayShot('ice', '.cache/snap-ice.png');
-charLineup('.cache/snap-chars.png');
-mapShots('.cache/snap-maps.png');
-console.log('готово');
+main().catch((e) => {
+  console.error('Фатальная ошибка:', e);
+  process.exit(1);
+});
