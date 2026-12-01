@@ -91,6 +91,43 @@ function renderShowcase(): string {
   return svg;
 }
 
+// ── Сцена сверху: вид как в игре (проверка глаз) ─────────────
+function renderTopDown(): string {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#2a3554');
+
+  // камера как в игре: круто сверху (~76°)
+  const camera = new THREE.PerspectiveCamera(55, 1.5, 0.1, 200);
+  camera.position.set(0, 15, 4);
+  camera.lookAt(0, 0, -2);
+
+  scene.add(new THREE.AmbientLight('#ffffff', 1.1));
+  const sun = new THREE.DirectionalLight('#fff2d0', 1.8);
+  sun.position.set(8, 20, 8);
+  scene.add(sun);
+  scene.add(new THREE.HemisphereLight('#7fbde6', '#3a2a1a', 0.7));
+
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(20, 32), new THREE.MeshStandardMaterial({ color: '#4a7a3a', roughness: 0.95 }));
+  ground.rotation.x = -Math.PI / 2;
+  scene.add(ground);
+
+  // 6 персонажей в ряд, лицом на север
+  const picks = ['chicken', 'owl', 'parrot', 'cat', 'penguin', 'phoenix'];
+  for (let i = 0; i < picks.length; i++) {
+    const def = CHARACTERS.find((c) => c.id === picks[i])!;
+    const m = buildCharacter(def);
+    m.root.position.set((i - 2.5) * 4, 0, 0);
+    m.root.rotation.y = -Math.PI / 2;
+    scene.add(m.root);
+  }
+
+  const svgRenderer = new SVGRenderer();
+  svgRenderer.setSize(600, 400);
+  svgRenderer.clear();
+  svgRenderer.render(scene, camera);
+  return svgRenderer.domElement.outerHTML;
+}
+
 // ── Сцена карты: расстановка по layout ───────────────────────
 function renderMap(idx: number): string {
   const map = MAPS[idx];
@@ -221,6 +258,13 @@ async function main() {
   if (!showcaseSvg || showcaseSvg.length < 100) fail('витрина: пустой SVG');
   await svgToPng(showcaseSvg, 800, 400, resolve(OUT, 'showcase.png'));
   console.log(`  ✓ showcase.png (${(showcaseSvg.length / 1024).toFixed(0)}КБ SVG)`);
+
+  // рендер сверху (как в игре)
+  console.log('  рендерю вид сверху…');
+  const topSvg = renderTopDown();
+  if (!topSvg || topSvg.length < 100) fail('вид сверху: пустой SVG');
+  await svgToPng(topSvg, 600, 400, resolve(OUT, 'topdown.png'));
+  console.log('  ✓ topdown.png');
 
   // рендер нескольких карт
   for (const idx of [0, 4, 6]) {

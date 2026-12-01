@@ -96,9 +96,9 @@ export interface Settings {
   sfx: number; // 0..1
   sens: number; // чувствительность камеры 0.5..2
 }
-export const SETTINGS_KEY = 'pikpik.settings.v1';
+export const SETTINGS_KEY = 'pikpik.settings.v2';
 export const DEFAULT_SETTINGS: Settings = {
-  attack: 'Mouse0',
+  attack: 'Space',
   ability1: 'KeyQ',
   ability2: 'KeyE',
   quality: 'high',
@@ -328,6 +328,7 @@ class AudioSys {
   private musicTimer: number | null = null;
   private step = 0;
   private nextTime = 0;
+  private lastSfx = new Map<SfxName, number>();
   musicVol = 0.5;
   sfxVol = 0.8;
 
@@ -499,6 +500,25 @@ class AudioSys {
 
   play(name: SfxName) {
     if (!this.ctx || this.sfxVol <= 0) return;
+    // рейт-лимит: не чаще чем раз в MIN_INTERVAL сек для каждого звука,
+    // чтобы залп из десятков попаданий не перегружал аудиоконтекст
+    const MIN_INTERVAL: Partial<Record<SfxName, number>> = {
+      peck: 0.07,
+      shoot: 0.07,
+      hit: 0.06,
+      hurt: 0.12,
+      ability: 0.1,
+      boom: 0.12,
+      dash: 0.1,
+      heal: 0.15,
+      ko: 0.2,
+      levelup: 0.3,
+    };
+    const minInt = MIN_INTERVAL[name] ?? 0.04;
+    const now = this.ctx.currentTime;
+    const last = this.lastSfx.get(name) ?? -1;
+    if (now - last < minInt) return;
+    this.lastSfx.set(name, now);
     switch (name) {
       case 'peck':
         this.noise(0.07, 2400, 0.16, 'highpass');

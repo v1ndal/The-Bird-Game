@@ -274,38 +274,39 @@ function lanePointDistance(lane: { pts: { x: number; z: number }[] }, x: number,
   return min;
 }
 
-// ── камера: третье лицо, орбита вокруг цели ──────────────────
+// ── камера: фикс-вид сверху-сзади, следует за игроком ─────────
 export class OrbitCam {
   target = new THREE.Vector3(0, 1, 0);
-  yaw = Math.PI * 0.25;
-  pitch = 0.9;
-  dist = 14;
-  minDist = 6;
-  maxDist = 40;
+  // фиксированный угол: круто сверху, как в MOBA
+  pitch = 1.32; // ~76° — почти вертикально, но видно вперед
+  dist = 16;
+  minDist = 9;
+  maxDist = 26;
   sensitivity = 1;
   constructor(private camera: THREE.PerspectiveCamera) {}
   setSensitivity(s: number) { this.sensitivity = s; }
   follow(x: number, z: number, y = 1) {
     this.target.set(x, y, z);
   }
-  drag(dx: number, dz: number) {
-    this.yaw -= dx * 0.005 * this.sensitivity;
-    this.pitch = Math.max(0.25, Math.min(1.45, this.pitch - dz * 0.005 * this.sensitivity));
-  }
+  // мышь больше не вращает камеру — вид зафиксирован сверху
+  drag(_dx: number, _dz: number) { /* no-op */ }
   zoom(d: number) {
     this.dist = Math.max(this.minDist, Math.min(this.maxDist, this.dist + d));
   }
   apply() {
-    const x = this.target.x + Math.cos(this.yaw) * Math.cos(this.pitch) * this.dist;
+    // камера ровно над игроком, чуть смещена назад по Z для глубины
+    const x = this.target.x;
     const y = this.target.y + Math.sin(this.pitch) * this.dist;
-    const z = this.target.z + Math.sin(this.yaw) * Math.cos(this.pitch) * this.dist;
+    const z = this.target.z + Math.cos(this.pitch) * this.dist;
     this.camera.position.set(x, y, z);
-    this.camera.lookAt(this.target);
+    this.camera.lookAt(this.target.x, this.target.y, this.target.z - 2);
   }
   worldFromScreen(ndcX: number, ndcY: number, groundY: number, mapSize: number): { x: number; z: number } {
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
-    const t = (groundY - ray.ray.origin.y) / ray.ray.direction.y;
+    const dy = ray.ray.direction.y;
+    if (Math.abs(dy) < 1e-4) return { x: this.target.x, z: this.target.z };
+    const t = (groundY - ray.ray.origin.y) / dy;
     const x = ray.ray.origin.x + ray.ray.direction.x * t;
     const z = ray.ray.origin.z + ray.ray.direction.z * t;
     return { x: Math.max(-mapSize, Math.min(mapSize, x)), z: Math.max(-mapSize, Math.min(mapSize, z)) };
